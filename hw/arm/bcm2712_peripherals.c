@@ -560,11 +560,16 @@ static void bcm2712_peripherals_realize(DeviceState *dev, Error **errp)
     create_unimp(s_base, &s->aon_pinctrl, "bcm2712-aon-pinctrl", AON_PINCTRL_OFFSET, AON_PINCTRL_SIZE);
     create_unimp(s_base, &s->rng200, "bcm2712-rng200", RNG200_OFFSET, RNG200_SIZE);
 
-    /* DMA remap region: 0xc0000000 -> 0x00000000 (30-bit DMA) */
+    /* DMA remap region: 0xc0000000 -> 0x00000000 (30-bit DMA).
+     * Real RAM is mapped into system memory with the default priority 0,
+     * so add this alias at priority -1: RAM wins wherever it exists
+     * (4 GiB+ boards map RAM across 0xc0000000..0x1_0000_0000), while on
+     * 2 GiB boards RAM stops at 0x8000_0000 and the alias still backs the
+     * 30-bit DMA window. */
     memory_region_init_alias(&s->dma_remap_mr, OBJECT(s), "dma-remap",
                              get_system_memory(), 0x00000000, DMA_REMAP_SIZE);
-    memory_region_add_subregion(get_system_memory(), DMA_REMAP_BASE,
-                                &s->dma_remap_mr);
+    memory_region_add_subregion_overlap(get_system_memory(), DMA_REMAP_BASE,
+                                        &s->dma_remap_mr, -1);
 }
 
 static void bcm2712_peripherals_class_init(ObjectClass *oc, void *data)
