@@ -58,48 +58,72 @@ struct Raspi5bMachineState {
  */
 
 /*
- * Describe the guest's real RAM above 1 GiB in a single /memory@<base> node.
- * The reg lists every usable range above 1 GiB, excluding the MMIO window
- * [0x7c000000, 0x80000000) where peripherals are mapped inside the RAM
- * address range:
+ * Describe the guest's real RAM above 1 GiB in one /memory@40000000 node.
+ * Peripherals are mapped inside the RAM address range in the MMIO window
+ * [0x7c000000, 0x80000000), so the usable ranges are
  *
- *   ram_size <= 1 GiB  -> no node (caller gates on this)
- *   ram_size == 2 GiB  -> <0x40000000, 0x3c000000>
- *   ram_size >= 4 GiB  -> <0x40000000, 0x3c000000>,
- *                         <0x80000000, ram_size - 0x80000000>
+ *   0x40000000 .. 0x7c000000   every board with more than 1 GiB
+ *   0x80000000 .. ram_size     4 GiB and larger boards
  *
- * Each address and size is encoded with two (64-bit) cells: sizes above
- * 2 GiB do not fit in a single cell.
+ * Ranges are encoded with the root's #address-cells / #size-cells. The Pi 5
+ * DTB declares #size-cells = 1, so a size cannot exceed 4 GiB - 1: the upper
+ * range is then split into 2 GiB pieces, as the Pi firmware does.
  */
-#define RASPI5B_RAM_FIRST_BASE  0x40000000ULL
-#define RASPI5B_RAM_FIRST_SIZE  0x3c000000ULL /* ends below the MMIO window */
-#define RASPI5B_RAM_SECOND_BASE 0x80000000ULL /* above the MMIO window */
+#define RASPI5B_RAM_LOW_BASE   0x40000000ULL
+#define RASPI5B_RAM_LOW_SIZE   0x3c000000ULL /* ends below the MMIO window */
+#define RASPI5B_RAM_HIGH_BASE  0x80000000ULL /* above the MMIO window */
+#define RASPI5B_RAM_CHUNK_MAX  0x80000000ULL /* fits one 32-bit size cell */
+#define RASPI5B_RAM_MAX_RANGES 16
 
-static int raspi5_add_memory_node(void *fdt, hwaddr mem_base, uint64_t ram_size)
+static int raspi5_memory_ranges(uint64_t ram_size, uint64_t chunk_max,
+                                uint64_t *base, uint64_t *len)
 {
-    int ret;
-    uint32_t propcells[8]; /* 2 ranges x (2 address cells + 2 size cells) */
-    int ncells = 0;
-    char *nodename = g_strdup_printf("/memory@%" PRIx64, mem_base);
+    int n = 0;
+    uint64_t addr = RASPI5B_RAM_HIGH_BASE;
 
-    /* Range 1: 0x40000000 .. 0x7c000000 (stops below the MMIO window) */
-    propcells[ncells++] = cpu_to_be32(0);
-    propcells[ncells++] = cpu_to_be32(mem_base);
-    propcells[ncells++] = cpu_to_be32(0);
-    propcells[ncells++] = cpu_to_be32(RASPI5B_RAM_FIRST_SIZE);
+    base[n] = RASPI5B_RAM_LOW_BASE;
+    len[n++] = RASPI5B_RAM_LOW_SIZE;
+    while (addr < ram_size && n < RASPI5B_RAM_MAX_RANGES) {
+        base[n] = addr;
+        len[n] = MIN(ram_size - addr, chunk_max);
+        addr += len[n++];
+    }
+    return n;
+}
 
-    /* Range 2: 0x80000000 .. ram_size, present only above 2 GiB */
-    if (ram_size > RASPI5B_RAM_SECOND_BASE) {
-        uint64_t len = ram_size - RASPI5B_RAM_SECOND_BASE;
-        propcells[ncells++] = cpu_to_be32(0);
-        propcells[ncells++] = cpu_to_be32(RASPI5B_RAM_SECOND_BASE);
-        propcells[ncells++] = cpu_to_be32(len >> 32);
-        propcells[ncells++] = cpu_to_be32(len);
+static int raspi5_add_memory_node(void *fdt, uint64_t ram_size)
+{
+    uint64_t base[RASPI5B_RAM_MAX_RANGES], len[RASPI5B_RAM_MAX_RANGES];
+    uint32_t cells[RASPI5B_RAM_MAX_RANGES * 4];
+    uint32_t acells, scells;
+    int nranges, ncells = 0, ret;
+    char *nodename;
+
+    acells = qemu_fdt_getprop_cell(fdt, "/", "#address-cells",
+                                   NULL, &error_fatal);
+    scells = qemu_fdt_getprop_cell(fdt, "/", "#size-cells",
+                                   NULL, &error_fatal);
+    if (acells != 2 || (scells != 1 && scells != 2)) {
+        error_report("raspi5b: dtb root #address-cells %u / #size-cells %u "
+                     "unsupported (need 2 / 1 or 2)", acells, scells);
+        return -1;
+    }
+    nranges = raspi5_memory_ranges(ram_size, scells == 1 ?
+                                   RASPI5B_RAM_CHUNK_MAX : UINT64_MAX,
+                                   base, len);
+    for (int i = 0; i < nranges; i++) {
+        cells[ncells++] = cpu_to_be32(base[i] >> 32);
+        cells[ncells++] = cpu_to_be32(base[i]);
+        if (scells == 2) {
+            cells[ncells++] = cpu_to_be32(len[i] >> 32);
+        }
+        cells[ncells++] = cpu_to_be32(len[i]);
     }
 
+    nodename = g_strdup_printf("/memory@%" PRIx64, (uint64_t)RASPI5B_RAM_LOW_BASE);
     qemu_fdt_add_subnode(fdt, nodename);
     qemu_fdt_setprop_string(fdt, nodename, "device_type", "memory");
-    ret = qemu_fdt_setprop(fdt, nodename, "reg", propcells,
+    ret = qemu_fdt_setprop(fdt, nodename, "reg", cells,
                            ncells * sizeof(uint32_t));
     g_free(nodename);
     return ret;
@@ -254,7 +278,7 @@ static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
     ram_size = board_ram_size(info->board_id);
 
     if (ram_size > 0x40000000) {
-        raspi5_add_memory_node(fdt, 0x40000000, ram_size);
+        raspi5_add_memory_node(fdt, ram_size);
     }
 }
 
