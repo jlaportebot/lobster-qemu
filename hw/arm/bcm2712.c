@@ -8,6 +8,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qemu/units.h"
 #include "qemu/module.h"
 #include "hw/arm/bcm2712.h"
 #include "hw/sysbus.h"
@@ -53,6 +54,11 @@
 /* The /axi children modelled so far end below the PCIe RC and MMC registers */
 #define BCM2712_AXI_BASE 0x1000000000ULL
 #define BCM2712_AXI_SIZE 0x02000000ULL
+
+#define BCM2712_MBOX_OFFSET 0x13880
+#define BCM2712_MBOX_SIZE 0x40
+/* Above the VideoCore RAM and peripheral aliases of the GPU bus */
+#define BCM2712_DMA_IDENTITY_PRIORITY 2
 
 static void bcm2712_gic_set_irq(void *opaque, int irq, int level)
 {
@@ -125,6 +131,37 @@ static void bcm2712_map_dt_windows(BCM2712State *s)
                                 BCM2712_PERI_SIZE);
     create_unimplemented_device("bcm2712-axi", BCM2712_AXI_BASE,
                                 BCM2712_AXI_SIZE);
+}
+
+/* mailbox@7c013880 (brcm,bcm2835-mbox): same registers as earlier SoCs */
+#define BCM2835_MBOX_REGS 0x80 /* their offset in the bcm2835-mbox region */
+static void bcm2712_map_mailbox(BCM2712State *s)
+{
+    BCMSocPeripheralBaseState *ps = BCM_SOC_PERIPHERALS_BASE(&s->peripherals);
+    MemoryRegion *mbox = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ps->mboxes), 0);
+
+    memory_region_init_alias(&s->mbox_alias_mr, OBJECT(s), "bcm2712-mbox",
+                             mbox, BCM2835_MBOX_REGS, BCM2712_MBOX_SIZE);
+    memory_region_add_subregion(&ps->peri_mr, BCM2712_MBOX_OFFSET,
+                                &s->mbox_alias_mr);
+}
+
+/*
+ * The firmware node has an empty dma-ranges: property buffers are passed by
+ * their physical address, not through the VideoCore aliases of earlier SoCs.
+ * LobsterOS keeps those aliases.
+ */
+static void bcm2712_map_identity_dma(BCM2712State *s)
+{
+    BCMSocPeripheralBaseState *ps = BCM_SOC_PERIPHERALS_BASE(&s->peripherals);
+    Object *ram = object_property_get_link(OBJECT(s), "ram", &error_abort);
+    uint64_t size = MIN(memory_region_size(MEMORY_REGION(ram)), 4 * GiB);
+
+    memory_region_init_alias(&s->dma_identity_mr, OBJECT(s), "bcm2712-dma-ram",
+                             MEMORY_REGION(ram), 0, size);
+    memory_region_add_subregion_overlap(&ps->gpu_bus_mr, 0,
+                                        &s->dma_identity_mr,
+                                        BCM2712_DMA_IDENTITY_PRIORITY);
 }
 
 static void bcm2712_init(Object *obj)
@@ -208,6 +245,10 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
                              BCM2712_PERI_BASE, 1);
 
     bcm2712_map_dt_windows(s);
+    bcm2712_map_mailbox(s);
+    if (!s->lobster_compat) {
+        bcm2712_map_identity_dma(s);
+    }
 
     /* Add dummy region at top of 40-bit IPA space (1TB - 4KB) to force
      * AddressSpace flat map to cover full 40-bit IPA range.
