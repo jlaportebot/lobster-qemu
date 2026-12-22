@@ -11,6 +11,7 @@
 #include "qemu/cutils.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
+#include "qapi/qapi-visit-common.h"
 #include "hw/arm/raspi_platform.h"
 #include "hw/registerfields.h"
 #include "qemu/error-report.h"
@@ -50,10 +51,12 @@ struct Raspi5bMachineState {
     bool verbose_dt;
 
     /*
-     * The kernel is not an arm64 Linux Image (LobsterOS, bare metal): keep
-     * the device tree edits and boot stub those kernels were written against.
+     * Keep the device tree edits, boot stub and paravirtual devices LobsterOS
+     * was written against.  "auto" picks that for a kernel which is not an
+     * arm64 Linux Image (bare metal).
      */
-    bool lobster_compat;
+    OnOffAuto lobster_compat_choice;
+    bool lobster_compat; /* the choice resolved at machine init */
 };
 
 /* arm64 Image header: magic "ARM\x64" (Documentation/arch/arm64/booting.rst) */
@@ -370,36 +373,10 @@ static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
     raspi5_add_high_memory(info, fdt);
 }
 
-static void raspi5b_machine_init(MachineState *machine)
+/* The paravirtual devices; a stock guest sees only the hardware */
+static void raspi5_create_lobster_devices(Raspi5bMachineState *s,
+                                          MachineState *machine)
 {
-    Raspi5bMachineState *s = RASPI5B_MACHINE(machine);
-    RaspiBaseMachineState *s_base = RASPI_BASE_MACHINE(machine);
-    RaspiBaseMachineClass *mc = RASPI_BASE_MACHINE_GET_CLASS(machine);
-    BCM2712State *soc = &s->soc;
-
-    s_base->binfo.modify_dtb = raspi5_modify_dtb;
-    s_base->binfo.board_id = mc->board_rev;
-    s_base->binfo.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
-
-    s->lobster_compat = machine->kernel_filename &&
-                        !raspi5_is_arm64_image(machine->kernel_filename);
-
-    object_initialize_child(OBJECT(machine), "soc", soc,
-                            board_soc_type(mc->board_rev));
-
-    qdev_prop_set_bit(DEVICE(soc), "lobster-compat", s->lobster_compat);
-
-    /* UART chardev connection is handled by raspi_base_machine_init via
-     * sysbus_create_simple / pl011 - do NOT manually set chardev here
-     * as it causes "chardev conflicts" errors. */
-
-    /* Keep all CPUs powered off until boot process starts them */
-    for (int cpu_idx = 0; cpu_idx < 4; cpu_idx++) {
-        object_property_set_bool(OBJECT(&((BCM283XBaseState *)soc)->cpu[cpu_idx].core), "start-powered-off", true, &error_abort);
-    }
-
-    raspi_base_machine_init(machine, (BCM283XBaseState *)soc);
-
     /* Create and map the LobsterOS input device at 0x7d008000
      * This MMIO device captures mouse/keyboard events from QEMU's display
      * layer and exposes them to the guest via a ring buffer. */
@@ -505,6 +482,66 @@ static void raspi5b_machine_init(MachineState *machine)
         sysbus_realize_and_unref(SYS_BUS_DEVICE(sys_dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(sys_dev), 0, 0x7d500000ULL);
     }
+}
+
+/*
+ * Resolve lobster-compat.  The SoC property is normally left to the machine; a
+ * -global for it is honoured, and a contradiction with the machine property is
+ * an error rather than one silently overriding the other.
+ */
+static bool raspi5_resolve_lobster_compat(Raspi5bMachineState *s,
+                                          MachineState *machine,
+                                          Error **errp)
+{
+    BCM2712State *soc = &s->soc;
+    OnOffAuto choice = s->lobster_compat_choice;
+    bool bare_metal = machine->kernel_filename &&
+                      !raspi5_is_arm64_image(machine->kernel_filename);
+
+    if (choice == ON_OFF_AUTO_AUTO) {
+        choice = soc->lobster_compat_prop;
+    } else if (soc->lobster_compat_prop != ON_OFF_AUTO_AUTO &&
+               soc->lobster_compat_prop != choice) {
+        error_setg(errp, "raspi5b: machine property lobster-compat and "
+                   "global bcm2712.lobster-compat disagree");
+        return false;
+    }
+    s->lobster_compat = choice == ON_OFF_AUTO_AUTO ? bare_metal
+                                                   : choice == ON_OFF_AUTO_ON;
+    soc->lobster_compat = s->lobster_compat;
+    return true;
+}
+
+static void raspi5b_machine_init(MachineState *machine)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(machine);
+    RaspiBaseMachineState *s_base = RASPI_BASE_MACHINE(machine);
+    RaspiBaseMachineClass *mc = RASPI_BASE_MACHINE_GET_CLASS(machine);
+    BCM2712State *soc = &s->soc;
+
+    s_base->binfo.modify_dtb = raspi5_modify_dtb;
+    s_base->binfo.board_id = mc->board_rev;
+    s_base->binfo.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
+
+    object_initialize_child(OBJECT(machine), "soc", soc,
+                            board_soc_type(mc->board_rev));
+
+    raspi5_resolve_lobster_compat(s, machine, &error_fatal);
+
+    /* UART chardev connection is handled by raspi_base_machine_init via
+     * sysbus_create_simple / pl011 - do NOT manually set chardev here
+     * as it causes "chardev conflicts" errors. */
+
+    /* Keep all CPUs powered off until boot process starts them */
+    for (int cpu_idx = 0; cpu_idx < 4; cpu_idx++) {
+        object_property_set_bool(OBJECT(&((BCM283XBaseState *)soc)->cpu[cpu_idx].core), "start-powered-off", true, &error_abort);
+    }
+
+    raspi_base_machine_init(machine, (BCM283XBaseState *)soc);
+
+    if (s->lobster_compat) {
+        raspi5_create_lobster_devices(s, machine);
+    }
 
     /*
      * For bare-metal kernels (no arm64 Image header), write a boot stub like
@@ -572,8 +609,32 @@ static void raspi5b_set_verbose_dt(Object *obj, bool val, Error **errp)
     s->verbose_dt = val;
 }
 
+static void raspi5b_get_lobster_compat(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    OnOffAuto value = RASPI5B_MACHINE(obj)->lobster_compat_choice;
+
+    visit_type_OnOffAuto(v, name, &value, errp);
+}
+
+static void raspi5b_set_lobster_compat(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    visit_type_OnOffAuto(v, name,
+                         &RASPI5B_MACHINE(obj)->lobster_compat_choice, errp);
+}
+
 static void raspi5b_base_class_init(ObjectClass *oc, void *data)
 {
+    object_class_property_add(oc, "lobster-compat", "OnOffAuto",
+                              raspi5b_get_lobster_compat,
+                              raspi5b_set_lobster_compat, NULL, NULL);
+    object_class_property_set_description(oc, "lobster-compat",
+        "LobsterOS device tree edits and paravirtual devices "
+        "(auto: for kernels that are not arm64 Linux Images)");
+
     /* Deterministic clock mode for the harness (E1.12) */
     object_class_property_add_bool(oc, "deterministic",
                                    raspi5b_get_deterministic,

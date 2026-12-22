@@ -511,7 +511,8 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
 }
 
 static const Property bcm2712_properties[] = {
-    DEFINE_PROP_BOOL("lobster-compat", BCM2712State, lobster_compat, false),
+    DEFINE_PROP_ON_OFF_AUTO("lobster-compat", BCM2712State,
+                            lobster_compat_prop, ON_OFF_AUTO_AUTO),
 };
 
 static void bcm2712_class_init(ObjectClass *oc, void *data)

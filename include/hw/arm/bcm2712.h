@@ -12,6 +12,7 @@
 #include "hw/arm/bcm2836.h"
 #include "hw/arm/bcm2712_peripherals.h"
 #include "hw/intc/arm_gic.h"
+#include "qapi/qapi-types-common.h"
 #include "hw/sd/bcm2712_sdhci.h"
 
 /* BCM2712 Peripheral base addresses */
@@ -59,6 +60,7 @@ struct BCM2712State {
     /* Stock kernels only: the SD card slot and the Wi-Fi SDIO bus */
     BCM2712SDHCIState sdhci_sd;
     BCM2712SDHCIState sdhci_sdio;
+    OnOffAuto lobster_compat_prop; /* -global bcm2712.lobster-compat */
     bool lobster_compat; /* interrupt wiring LobsterOS was written against */
 };
 
