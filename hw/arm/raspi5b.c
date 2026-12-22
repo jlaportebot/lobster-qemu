@@ -46,7 +46,18 @@ struct Raspi5bMachineState {
 
     /* Log a summary of DT nodes disabled by modify_dtb (E1.5) */
     bool verbose_dt;
+
+    /*
+     * The kernel is not an arm64 Linux Image (LobsterOS, bare metal): keep
+     * the device tree edits and boot stub those kernels were written against.
+     */
+    bool lobster_compat;
 };
+
+/* arm64 Image header: magic "ARM\x64" (Documentation/arch/arm64/booting.rst) */
+#define RASPI5B_ARM64_MAGIC_OFFSET 56
+#define RASPI5B_ARM64_MAGIC        "ARM\x64"
+#define RASPI5B_ARM64_MAGIC_LEN    4
 
 /* Guest RTC origin in deterministic mode: 2021-01-01 00:00:00 UTC */
 #define LOBSTER_DETERMINISTIC_EPOCH_SECS 1609459200ULL
@@ -142,9 +153,50 @@ static bool raspi5_verbose_dt(const struct arm_boot_info *info)
     return RASPI5B_MACHINE(base)->verbose_dt;
 }
 
+/* Stock kernels (kernel_2712.img) are gzip files around an arm64 Image */
+static bool raspi5_is_arm64_image(const char *filename)
+{
+    g_autofree uint8_t *data = NULL;
+    ssize_t size;
+
+    size = load_image_gzipped_buffer(filename, LOAD_IMAGE_MAX_GUNZIP_BYTES,
+                                     &data);
+    if (size < 0) {
+        gsize raw_size;
+
+        if (!g_file_get_contents(filename, (gchar **)&data, &raw_size, NULL)) {
+            return false;
+        }
+        size = raw_size;
+    }
+    return size >= RASPI5B_ARM64_MAGIC_OFFSET + RASPI5B_ARM64_MAGIC_LEN &&
+           !memcmp(data + RASPI5B_ARM64_MAGIC_OFFSET, RASPI5B_ARM64_MAGIC,
+                   RASPI5B_ARM64_MAGIC_LEN);
+}
+
+/* arm_load_dtb() only describes the first bank; add the rest of the RAM */
+static void raspi5_add_high_memory(const struct arm_boot_info *info, void *fdt)
+{
+    uint64_t ram_size = board_ram_size(info->board_id);
+
+    if (ram_size > RASPI5B_RAM_LOW_BASE) {
+        raspi5_add_memory_node(fdt, ram_size);
+    }
+}
+
 static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
 {
-    uint64_t ram_size;
+    const RaspiBaseMachineState *base =
+        container_of(info, RaspiBaseMachineState, binfo);
+
+    /*
+     * A stock kernel gets the official device tree as the firmware hands it
+     * over: only memory, chosen and psci change.
+     */
+    if (!RASPI5B_MACHINE(base)->lobster_compat) {
+        raspi5_add_high_memory(info, fdt);
+        return;
+    }
 
     /* Explicitly disable RP1 UARTs (they don't inherit disabled status properly)
      * Do this FIRST before disabling their parent nodes */
@@ -275,11 +327,7 @@ static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
         }
     }
 
-    ram_size = board_ram_size(info->board_id);
-
-    if (ram_size > 0x40000000) {
-        raspi5_add_memory_node(fdt, ram_size);
-    }
+    raspi5_add_high_memory(info, fdt);
 }
 
 static void raspi5b_machine_init(MachineState *machine)
@@ -292,6 +340,9 @@ static void raspi5b_machine_init(MachineState *machine)
     s_base->binfo.modify_dtb = raspi5_modify_dtb;
     s_base->binfo.board_id = mc->board_rev;
     s_base->binfo.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
+
+    s->lobster_compat = machine->kernel_filename &&
+                        !raspi5_is_arm64_image(machine->kernel_filename);
 
     object_initialize_child(OBJECT(machine), "soc", soc,
                             board_soc_type(mc->board_rev));
@@ -413,58 +464,45 @@ static void raspi5b_machine_init(MachineState *machine)
         sysbus_mmio_map(SYS_BUS_DEVICE(sys_dev), 0, 0x7d500000ULL);
     }
 
-    /* For bare-metal kernels (no ARM64 Linux magic header), write a proper
-     * bootloader using the Linux bootloader_aarch64 which sets up registers
-     * and jumps to the kernel. This handles fixups correctly. */
-    if (machine->kernel_filename) {
-        gsize len;
-        gchar *buf;
-        bool has_linux_magic = false;
-        if (g_file_get_contents(machine->kernel_filename, &buf, &len, NULL)) {
-            if (len > 60 && memcmp(buf + 56, "ARM\x64", 4) == 0) {
-                has_linux_magic = true;
-            }
-            g_free(buf);
+    /*
+     * For bare-metal kernels (no arm64 Image header), write a boot stub like
+     * the Linux one, which sets up registers and jumps to the kernel.
+     */
+    if (s->lobster_compat) {
+        /* x0 = DTB, x1-x3 = 0, then branch to the kernel entry */
+        hwaddr dtb_addr = s_base->binfo.dtb_start;
+        hwaddr real_entry = s_base->binfo.entry;
+        if (real_entry == 0) {
+            real_entry = 0x80000; /* KERNEL64_LOAD_ADDR for raw images */
         }
 
-        if (!has_linux_magic) {
-            /* Bare-metal kernel: write Linux-compatible bootloader at address 0.
-             * This uses the same bootloader_aarch64 as Linux, which properly
-             * sets up x0=DTB, x1-3=0, x4=kernel_entry, and branches to x4. */
-            hwaddr dtb_addr = s_base->binfo.dtb_start;
-            hwaddr real_entry = s_base->binfo.entry;
-            if (real_entry == 0) {
-                real_entry = 0x80000; /* KERNEL64_LOAD_ADDR for raw AArch64 images */
-            }
+        /* Override entry to 0 so the CPU starts at our stub at address 0 */
+        s_base->binfo.entry = 0;
 
-            /* Override entry to 0 so CPU starts at our bootloader at address 0 */
-            s_base->binfo.entry = 0;
+        /* Set up fixup context for bootloader_aarch64 */
+        uint32_t fixupcontext[FIXUP_MAX];
+        fixupcontext[FIXUP_ARGPTR_LO] = (uint32_t)dtb_addr;
+        fixupcontext[FIXUP_ARGPTR_HI] = (uint32_t)(dtb_addr >> 32);
+        fixupcontext[FIXUP_ENTRYPOINT_LO] = (uint32_t)real_entry;
+        fixupcontext[FIXUP_ENTRYPOINT_HI] = (uint32_t)(real_entry >> 32);
 
-            /* Set up fixup context for bootloader_aarch64 */
-            uint32_t fixupcontext[FIXUP_MAX];
-            fixupcontext[FIXUP_ARGPTR_LO] = (uint32_t)dtb_addr;
-            fixupcontext[FIXUP_ARGPTR_HI] = (uint32_t)(dtb_addr >> 32);
-            fixupcontext[FIXUP_ENTRYPOINT_LO] = (uint32_t)real_entry;
-            fixupcontext[FIXUP_ENTRYPOINT_HI] = (uint32_t)(real_entry >> 32);
+        /* The same stub as Linux (bootloader_aarch64 in hw/arm/boot.c) */
+        static const ARMInsnFixup bootloader_aarch64[] = {
+            { 0x580000c0 }, /* ldr x0, arg ; low 32 bits of DTB */
+            { 0xaa1f03e1 }, /* mov x1, xzr */
+            { 0xaa1f03e2 }, /* mov x2, xzr */
+            { 0xaa1f03e3 }, /* mov x3, xzr */
+            { 0x58000084 }, /* ldr x4, entry ; low 32 bits of entry */
+            { 0xd61f0080 }, /* br x4      ; Jump to the kernel entry point */
+            { 0, FIXUP_ARGPTR_LO }, /* arg: .word @DTB low */
+            { 0, FIXUP_ARGPTR_HI }, /* .word @DTB high */
+            { 0, FIXUP_ENTRYPOINT_LO }, /* entry: .word @Entry low */
+            { 0, FIXUP_ENTRYPOINT_HI }, /* .word @Entry high */
+            { 0, FIXUP_TERMINATOR }
+        };
 
-            /* Use the same bootloader as Linux (bootloader_aarch64 from hw/arm/boot.c) */
-            static const ARMInsnFixup bootloader_aarch64[] = {
-                { 0x580000c0 }, /* ldr x0, arg ; Load the lower 32-bits of DTB */
-                { 0xaa1f03e1 }, /* mov x1, xzr */
-                { 0xaa1f03e2 }, /* mov x2, xzr */
-                { 0xaa1f03e3 }, /* mov x3, xzr */
-                { 0x58000084 }, /* ldr x4, entry ; Load the lower 32-bits of kernel entry */
-                { 0xd61f0080 }, /* br x4      ; Jump to the kernel entry point */
-                { 0, FIXUP_ARGPTR_LO }, /* arg: .word @DTB Lower 32-bits */
-                { 0, FIXUP_ARGPTR_HI }, /* .word @DTB Higher 32-bits */
-                { 0, FIXUP_ENTRYPOINT_LO }, /* entry: .word @Kernel Entry Lower 32-bits */
-                { 0, FIXUP_ENTRYPOINT_HI }, /* .word @Kernel Entry Higher 32-bits */
-                { 0, FIXUP_TERMINATOR }
-            };
-
-            arm_write_bootloader("baremetal-bootloader", &address_space_memory, 0,
-                                 bootloader_aarch64, fixupcontext);
-        }
+        arm_write_bootloader("baremetal-bootloader", &address_space_memory, 0,
+                             bootloader_aarch64, fixupcontext);
     }
 }
 
