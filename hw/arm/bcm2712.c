@@ -14,6 +14,8 @@
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
 #include "hw/misc/unimp.h"
+#include "hw/misc/bcm2712_iommu.h"
+#include "hw/misc/bcm2712_rescal.h"
 #include "hw/irq.h"
 #include "hw/intc/arm_gic.h"
 #include "hw/arm/bcm2712_peripherals.h"
@@ -70,6 +72,13 @@
 #define GIC_SPI_INTERRUPT_SDHCI_SDIO 274
 /* cd-gpios of mmc@fff000: gpio@7d517c00 line 5, active low */
 #define BCM2712_SD_CDET_N_LINE 5
+
+/* reset-controller@119500, and the iommu@ and iommuc@ nodes of /axi */
+#define BCM2712_RESCAL_BASE 0x1000119500ULL
+#define BCM2712_IOMMUC_BASE 0x1000005b00ULL
+static const hwaddr bcm2712_iommu_bases[] = {
+    0x1000005100ULL, 0x1000005200ULL, 0x1000005280ULL,
+};
 
 #define BCM2712_MBOX_OFFSET 0x13880
 #define BCM2712_MBOX_SIZE 0x40
@@ -221,6 +230,43 @@ static bool bcm2712_realize_mmc(BCM2712State *s, Error **errp)
     return true;
 }
 
+static bool bcm2712_map_new_device(BCM2712State *s, const char *type,
+                                   const char *name, hwaddr base,
+                                   Error **errp)
+{
+    DeviceState *dev = qdev_new(type);
+
+    object_property_add_child(OBJECT(s), name, OBJECT(dev));
+    if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), errp)) {
+        return false;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+    return true;
+}
+
+/*
+ * Blocks stock drivers probe: rescal completes its calibration, the IOMMUs
+ * identify themselves but do not translate.
+ */
+static bool bcm2712_realize_axi_blocks(BCM2712State *s, Error **errp)
+{
+    if (!bcm2712_map_new_device(s, TYPE_BCM2712_RESCAL, "rescal",
+                                BCM2712_RESCAL_BASE, errp) ||
+        !bcm2712_map_new_device(s, TYPE_BCM2712_IOMMUC, "iommuc",
+                                BCM2712_IOMMUC_BASE, errp)) {
+        return false;
+    }
+    for (int i = 0; i < ARRAY_SIZE(bcm2712_iommu_bases); i++) {
+        g_autofree char *name = g_strdup_printf("iommu%d", i);
+
+        if (!bcm2712_map_new_device(s, TYPE_BCM2712_IOMMU, name,
+                                    bcm2712_iommu_bases[i], errp)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void bcm2712_init(Object *obj)
 {
     BCM2712State *s = BCM2712(obj);
@@ -298,6 +344,9 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
                              BCM2712_PERI_BASE, 1);
 
     bcm2712_map_dt_windows(s);
+    if (!bcm2712_realize_axi_blocks(s, errp)) {
+        return;
+    }
     bcm2712_map_mailbox(s);
     if (!s->lobster_compat) {
         bcm2712_map_identity_dma(s);

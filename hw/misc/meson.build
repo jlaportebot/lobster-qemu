@@ -89,6 +89,8 @@ system_ss.add(when: 'CONFIG_RASPI', if_true: files(
   'bcm2835_property.c',
   'bcm2835_rng.c',
   'bcm2712_rng200.c',
+  'bcm2712_rescal.c',
+  'bcm2712_iommu.c',
   'bcm2835_thermal.c',
   'bcm2835_cprman.c',
   'bcm2835_powermgt.c',
