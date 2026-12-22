@@ -24,6 +24,8 @@ console=ttyAMA10,115200 keep_bootcon"
 readonly INITRAMFS_RE='\(initramfs\)|[Ww]aiting for root (file system|device)'
 readonly FAILURE_RE='Internal error|Oops|Kernel panic|BUG: '\
 '|soft lockup|hung task|Unable to handle kernel|rcu.*(stall|detected)'
+# Warnings expected until the IOMMUs return their identification registers
+readonly KNOWN_WARNING_RE=' at drivers/iommu/bcm2712-iommu\.c:159 '
 
 die() {
     echo "boot-stock-pi5: $*" >&2
@@ -97,10 +99,16 @@ not_seen() {
     ! seen "$1"
 }
 
+# shellcheck disable=SC2317
+no_new_warning() {
+    ! grep -a 'WARNING: CPU' "$log" | grep -qvE "$KNOWN_WARNING_RE"
+}
+
 check "emulator still running" "$emulator_alive"
 check "A kernel log on uart10" seen "Linux version"
 check "B four processors online" seen "SMP: Total of 4 processors activated"
 check "C initramfs reached" seen "$INITRAMFS_RE"
 check "C no oops, panic or stall" not_seen "$FAILURE_RE"
+check "C no unexpected kernel warning" no_new_warning
 echo "accel=${ACCEL:-tcg} seconds=$((SECONDS - start)) log=$log"
 exit $status
