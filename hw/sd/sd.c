@@ -985,22 +985,34 @@ static const VMStateDescription sd_vmstate = {
     },
 };
 
-static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+static void sd_blk_read_buf(SDState *sd, uint64_t addr, uint32_t len,
+                            void *buf)
 {
     trace_sdcard_read_block(addr, len);
     addr += sd_bootpart_offset(sd);
-    if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+    if (!sd->blk || blk_pread(sd->blk, addr, len, buf, 0) < 0) {
         fprintf(stderr, "sd_blk_read: read error on host side\n");
+    }
+}
+
+static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+{
+    sd_blk_read_buf(sd, addr, len, sd->data);
+}
+
+static void sd_blk_write_buf(SDState *sd, uint64_t addr, uint32_t len,
+                             const void *buf)
+{
+    trace_sdcard_write_block(addr, len);
+    addr += sd_bootpart_offset(sd);
+    if (!sd->blk || blk_pwrite(sd->blk, addr, len, buf, 0) < 0) {
+        fprintf(stderr, "sd_blk_write: write error on host side\n");
     }
 }
 
 static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
 {
-    trace_sdcard_write_block(addr, len);
-    addr += sd_bootpart_offset(sd);
-    if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
-        fprintf(stderr, "sd_blk_write: write error on host side\n");
-    }
+    sd_blk_write_buf(sd, addr, len, sd->data);
 }
 
 static void sd_erase(SDState *sd)
@@ -2496,6 +2508,155 @@ static uint8_t sd_read_byte(SDState *sd)
     return ret;
 }
 
+/*
+ * Bulk data path.  Whatever it cannot do exactly as the byte path would
+ * (errors, partial blocks, other commands) is left to the byte path.
+ */
+
+/* How many of @length bytes start whole blocks that may move at once */
+static uint32_t sd_bulk_blocks(SDState *sd, size_t length, uint32_t blk_len)
+{
+    uint64_t blocks;
+
+    if (!blk_len || sd->data_offset || sd->data_start >= sd->size) {
+        return 0;
+    }
+    blocks = MIN(length, BDRV_REQUEST_MAX_BYTES) / blk_len;
+    blocks = MIN(blocks, (sd->size - sd->data_start) / blk_len);
+    if (sd->multi_blk_cnt) {
+        blocks = MIN(blocks, sd->multi_blk_cnt);
+    }
+    return blocks;
+}
+
+/* Account for @blocks moved; return true if the CMD23 count ran out */
+static bool sd_bulk_advance(SDState *sd, uint32_t blocks, uint32_t blk_len)
+{
+    sd->data_start += (uint64_t)blocks * blk_len;
+    if (!sd->multi_blk_cnt) {
+        return false;
+    }
+    sd->multi_blk_cnt -= blocks;
+    return !sd->multi_blk_cnt;
+}
+
+static bool sd_bulk_allowed(SDState *sd, int state)
+{
+    return sd->blk && blk_is_inserted(sd->blk) && sd->state == state &&
+           !(sd->card_status & (ADDRESS_ERROR | WP_VIOLATION));
+}
+
+/* Return the number of bytes read, 0 if the byte path has to take over */
+static size_t sd_bulk_read(SDState *sd, uint8_t *buf, size_t length)
+{
+    uint32_t blk_len, blocks, count;
+
+    if (!sd_bulk_allowed(sd, sd_sendingdata_state)) {
+        return 0;
+    }
+    if (sd->current_cmd == 17) {
+        count = MIN(length, sd->data_size - sd->data_offset);
+        memcpy(buf, sd->data + sd->data_offset, count);
+        sd->data_offset += count;
+        if (sd->data_offset >= sd->data_size) {
+            sd->state = sd_transfer_state;
+        }
+        return count;
+    }
+    if (sd->current_cmd != 18) {
+        return 0;
+    }
+    blk_len = sd_blk_len(sd);
+    blocks = sd_bulk_blocks(sd, length, blk_len);
+    if (!blocks) {
+        return 0;
+    }
+    sd_blk_read_buf(sd, sd->data_start, blocks * blk_len, buf);
+    if (sd_bulk_advance(sd, blocks, blk_len)) {
+        sd->state = sd_transfer_state;
+    }
+    return (size_t)blocks * blk_len;
+}
+
+/* Whole blocks in front of the first write protected one (SDSC only) */
+static uint32_t sd_bulk_writable(SDState *sd, uint32_t blocks)
+{
+    if (sd->size > SDSC_MAX_CAPACITY) {
+        return blocks;
+    }
+    for (uint32_t i = 0; i < blocks; i++) {
+        if (sd_wp_addr(sd, sd->data_start + (uint64_t)i * sd->blk_len)) {
+            return i;
+        }
+    }
+    return blocks;
+}
+
+/* Return the number of bytes written, 0 if the byte path has to take over */
+static size_t sd_bulk_write(SDState *sd, const uint8_t *buf, size_t length)
+{
+    uint32_t blocks, count;
+
+    if (!sd_bulk_allowed(sd, sd_receivingdata_state)) {
+        return 0;
+    }
+    if (sd->current_cmd == 24) {
+        count = MIN(length, sd->data_size - sd->data_offset);
+        memcpy(sd->data + sd->data_offset, buf, count);
+        sd->data_offset += count;
+        if (sd->data_offset >= sd->data_size) {
+            sd_blk_write(sd, sd->data_start, sd->data_offset);
+            sd->blk_written++;
+            sd->csd[14] |= 0x40;
+            sd->state = sd_transfer_state;
+        }
+        return count;
+    }
+    if (sd->current_cmd != 25) {
+        return 0;
+    }
+    blocks = sd_bulk_blocks(sd, length, sd->blk_len);
+    blocks = sd_bulk_writable(sd, blocks);
+    if (!blocks) {
+        return 0;
+    }
+    sd_blk_write_buf(sd, sd->data_start, blocks * sd->blk_len, buf);
+    sd->blk_written += blocks;
+    sd->csd[14] |= 0x40;
+    if (sd_bulk_advance(sd, blocks, sd->blk_len)) {
+        sd->state = sd_transfer_state;
+    }
+    return (size_t)blocks * sd->blk_len;
+}
+
+static void sd_read_data(SDState *sd, uint8_t *buf, size_t length)
+{
+    while (length) {
+        size_t done = sd_bulk_read(sd, buf, length);
+
+        if (!done) {
+            *buf = sd_read_byte(sd);
+            done = 1;
+        }
+        buf += done;
+        length -= done;
+    }
+}
+
+static void sd_write_data(SDState *sd, const uint8_t *buf, size_t length)
+{
+    while (length) {
+        size_t done = sd_bulk_write(sd, buf, length);
+
+        if (!done) {
+            sd_write_byte(sd, *buf);
+            done = 1;
+        }
+        buf += done;
+        length -= done;
+    }
+}
+
 static bool sd_receive_ready(SDState *sd)
 {
     return sd->state == sd_receivingdata_state;
@@ -2768,6 +2929,8 @@ static void sdmmc_common_class_init(ObjectClass *klass, void *data)
     sc->do_command = sd_do_command;
     sc->write_byte = sd_write_byte;
     sc->read_byte = sd_read_byte;
+    sc->read_data = sd_read_data;
+    sc->write_data = sd_write_data;
     sc->receive_ready = sd_receive_ready;
     sc->data_ready = sd_data_ready;
     sc->get_inserted = sd_get_inserted;

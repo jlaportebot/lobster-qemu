@@ -124,6 +124,12 @@ void sdbus_write_data(SDBus *sdbus, const void *buf, size_t length)
     if (card) {
         SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
 
+        /* Tracing wants to see every byte, so it keeps the byte path */
+        if (sc->write_data &&
+            !trace_event_get_state_backends(TRACE_SDBUS_WRITE)) {
+            sc->write_data(card, data, length);
+            return;
+        }
         for (size_t i = 0; i < length; i++) {
             trace_sdbus_write(sdbus_name(sdbus), data[i]);
             sc->write_byte(card, data[i]);
@@ -154,6 +160,11 @@ void sdbus_read_data(SDBus *sdbus, void *buf, size_t length)
     if (card) {
         SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
 
+        if (sc->read_data &&
+            !trace_event_get_state_backends(TRACE_SDBUS_READ)) {
+            sc->read_data(card, data, length);
+            return;
+        }
         for (size_t i = 0; i < length; i++) {
             data[i] = sc->read_byte(card);
             trace_sdbus_read(sdbus_name(sdbus), data[i]);

@@ -85,6 +85,7 @@ struct SDHCIState {
     uint16_t version;      /* Host Controller Version Register */
 
     uint8_t  *fifo_buffer; /* SD host i/o FIFO buffer */
+    uint8_t  *bounce_buffer; /* whole blocks of a DMA transfer */
     uint32_t buf_maxsz;
     uint16_t data_count;   /* current element in FIFO buffer */
     uint8_t  stopped_state;/* Current SDHC state */

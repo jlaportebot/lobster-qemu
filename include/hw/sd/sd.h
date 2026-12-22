@@ -114,6 +114,14 @@ struct SDCardClass {
      * Return: byte value read
      */
     uint8_t (*read_byte)(SDState *sd);
+    /**
+     * Read or write many bytes at once.  Optional.
+     *
+     * Same result and card state as @length calls of read_byte/write_byte,
+     * but whole blocks of a data transfer take one block request.
+     */
+    void (*read_data)(SDState *sd, uint8_t *buf, size_t length);
+    void (*write_data)(SDState *sd, const uint8_t *buf, size_t length);
     bool (*receive_ready)(SDState *sd);
     bool (*data_ready)(SDState *sd);
     void (*set_voltage)(SDState *sd, uint16_t millivolts);

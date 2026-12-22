@@ -40,6 +40,9 @@
 #include "trace.h"
 #include "qom/object.h"
 
+/* Largest piece of a DMA transfer that moves in one go */
+#define SDHC_BOUNCE_SIZE (64 * KiB)
+
 #define TYPE_SDHCI_BUS "sdhci-bus"
 /* This is reusing the SDBus typedef from SD_BUS */
 DECLARE_INSTANCE_CHECKER(SDBus, SDHCI_BUS,
@@ -596,6 +599,49 @@ static void sdhci_write_dataport(SDHCIState *s, uint32_t value, unsigned size)
  * Single DMA data transfer
  */
 
+/*
+ * DMA moves whole blocks through a bounce buffer, up to SDHC_BOUNCE_SIZE in
+ * one go.  Only the pieces of a block split across descriptors or buffer
+ * boundaries go through the FIFO buffer.
+ */
+/* Number of whole blocks at the head of @bytes that may move at once */
+static uint32_t sdhci_bulk_blocks(SDHCIState *s, uint32_t bytes)
+{
+    const uint16_t block_size = s->blksize & BLOCK_SIZE_MASK;
+    uint32_t blocks;
+
+    if (s->data_count || !block_size) {
+        return 0;
+    }
+    blocks = MIN(bytes, SDHC_BOUNCE_SIZE) / block_size;
+    if (s->trnmod & SDHC_TRNS_BLK_CNT_EN) {
+        blocks = MIN(blocks, s->blkcnt);
+    }
+    return blocks;
+}
+
+/* Move @blocks between the card and guest memory at @addr, per TRNMOD */
+static MemTxResult sdhci_bulk_move(SDHCIState *s, hwaddr addr,
+                                   uint32_t blocks, MemTxAttrs attrs)
+{
+    size_t bytes = blocks * (s->blksize & BLOCK_SIZE_MASK);
+    MemTxResult res;
+
+    if (s->trnmod & SDHC_TRNS_READ) {
+        sdbus_read_data(&s->sdbus, s->bounce_buffer, bytes);
+        res = dma_memory_write(s->dma_as, addr, s->bounce_buffer, bytes, attrs);
+    } else {
+        res = dma_memory_read(s->dma_as, addr, s->bounce_buffer, bytes, attrs);
+        if (res == MEMTX_OK) {
+            sdbus_write_data(&s->sdbus, s->bounce_buffer, bytes);
+        }
+    }
+    if (res == MEMTX_OK && (s->trnmod & SDHC_TRNS_BLK_CNT_EN)) {
+        s->blkcnt -= blocks;
+    }
+    return res;
+}
+
 /* Multi block SDMA transfer */
 static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
 {
@@ -623,6 +669,19 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
     if (s->trnmod & SDHC_TRNS_READ) {
         s->prnsts |= SDHC_DOING_READ;
         while (s->blkcnt) {
+            uint32_t blocks = sdhci_bulk_blocks(s, page_aligned ?
+                                                boundary_count : UINT32_MAX);
+
+            if (blocks) {
+                sdhci_bulk_move(s, s->sdmasysad, blocks,
+                                MEMTXATTRS_UNSPECIFIED);
+                s->sdmasysad += blocks * block_size;
+                boundary_count -= blocks * block_size;
+                if (page_aligned && boundary_count == 0) {
+                    break;
+                }
+                continue;
+            }
             if (s->data_count == 0) {
                 sdbus_read_data(&s->sdbus, s->fifo_buffer, block_size);
             }
@@ -650,6 +709,19 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
     } else {
         s->prnsts |= SDHC_DOING_WRITE;
         while (s->blkcnt) {
+            uint32_t blocks = sdhci_bulk_blocks(s, page_aligned ?
+                                                boundary_count : UINT32_MAX);
+
+            if (blocks) {
+                sdhci_bulk_move(s, s->sdmasysad, blocks,
+                                MEMTXATTRS_UNSPECIFIED);
+                s->sdmasysad += blocks * block_size;
+                boundary_count -= blocks * block_size;
+                if (page_aligned && boundary_count == 0) {
+                    break;
+                }
+                continue;
+            }
             begin = s->data_count;
             if (((boundary_count + begin) < block_size) && page_aligned) {
                 s->data_count = boundary_count + begin;
@@ -817,6 +889,20 @@ static void sdhci_do_adma(SDHCIState *s)
             if (s->trnmod & SDHC_TRNS_READ) {
                 s->prnsts |= SDHC_DOING_READ;
                 while (length) {
+                    uint32_t blocks = sdhci_bulk_blocks(s, length);
+
+                    if (blocks) {
+                        res = sdhci_bulk_move(s, dscr.addr, blocks, attrs);
+                        if (res != MEMTX_OK) {
+                            break;
+                        }
+                        dscr.addr += blocks * block_size;
+                        length -= blocks * block_size;
+                        if ((s->trnmod & SDHC_TRNS_BLK_CNT_EN) && !s->blkcnt) {
+                            break;
+                        }
+                        continue;
+                    }
                     if (s->data_count == 0) {
                         sdbus_read_data(&s->sdbus, s->fifo_buffer, block_size);
                     }
@@ -849,6 +935,20 @@ static void sdhci_do_adma(SDHCIState *s)
             } else {
                 s->prnsts |= SDHC_DOING_WRITE;
                 while (length) {
+                    uint32_t blocks = sdhci_bulk_blocks(s, length);
+
+                    if (blocks) {
+                        res = sdhci_bulk_move(s, dscr.addr, blocks, attrs);
+                        if (res != MEMTX_OK) {
+                            break;
+                        }
+                        dscr.addr += blocks * block_size;
+                        length -= blocks * block_size;
+                        if ((s->trnmod & SDHC_TRNS_BLK_CNT_EN) && !s->blkcnt) {
+                            break;
+                        }
+                        continue;
+                    }
                     begin = s->data_count;
                     if ((length + begin) < block_size) {
                         s->data_count = length + begin;
@@ -1430,6 +1530,8 @@ void sdhci_initfn(SDHCIState *s)
                                    sdhci_raise_insertion_irq, s);
     s->transfer_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                      sdhci_data_transfer, s);
+    /* Scratch space within one transfer step, so not part of vmstate */
+    s->bounce_buffer = g_malloc(SDHC_BOUNCE_SIZE);
 
     s->io_ops = &sdhci_mmio_le_ops;
 }
@@ -1441,6 +1543,8 @@ void sdhci_uninitfn(SDHCIState *s)
 
     g_free(s->fifo_buffer);
     s->fifo_buffer = NULL;
+    g_free(s->bounce_buffer);
+    s->bounce_buffer = NULL;
 }
 
 void sdhci_common_realize(SDHCIState *s, Error **errp)
