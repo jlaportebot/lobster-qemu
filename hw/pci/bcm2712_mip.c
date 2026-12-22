@@ -13,10 +13,43 @@
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "qemu/module.h"
+#include "qemu/log.h"
 #include "hw/arm/bcm2712_mip_msi.h"
 
+/*
+ * Registers as named by drivers/irqchip/irq-bcm2712-mip.c.  They only hold
+ * what was written: raising an MSI through them is not modelled yet.
+ */
+#define MIP_INT_RAISE 0x00
+
+static uint64_t bcm2712_mip_msi_read(void *opaque, hwaddr offset,
+                                     unsigned size)
+{
+    BCM2712MIPMSIState *s = opaque;
+
+    return s->regs[offset / sizeof(uint32_t)];
+}
+
+static void bcm2712_mip_msi_write(void *opaque, hwaddr offset,
+                                  uint64_t value, unsigned size)
+{
+    BCM2712MIPMSIState *s = opaque;
+
+    if (offset == MIP_INT_RAISE) {
+        qemu_log_mask(LOG_UNIMP, "bcm2712-mip: raising an MSI "
+                      "(0x%" PRIx64 ") is not implemented\n", value);
+    }
+    s->regs[offset / sizeof(uint32_t)] = value;
+}
+
 static const MemoryRegionOps bcm2712_mip_msi_ops = {
+    .read = bcm2712_mip_msi_read,
+    .write = bcm2712_mip_msi_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
 };
 
 static void bcm2712_mip_msi_init(Object *obj)
@@ -24,7 +57,7 @@ static void bcm2712_mip_msi_init(Object *obj)
     BCM2712MIPMSIState *s = BCM2712_MIP_MSI(obj);
 
     memory_region_init_io(&s->mmio, obj, &bcm2712_mip_msi_ops,
-                          s, "bcm2712-mip-msi", 0xc0);
+                          s, "bcm2712-mip-msi", BCM2712_MIP_MSI_REGS_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
 }
 
