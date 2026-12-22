@@ -390,114 +390,129 @@ static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
     raspi5_add_high_memory(info, fdt);
 }
 
+/* Where a raw AArch64 image is loaded (KERNEL64_LOAD_ADDR in boot.c) */
+#define BAREMETAL_LOAD_ADDR 0x80000
+
+/* Windows of the paravirtual devices, as LobsterOS expects them */
+#define LOBSTER_INPUT_BASE  0x7d008000ULL /* mouse and keyboard event ring */
+#define LOBSTER_NET_BASE    0x7d009000ULL /* HTTP fetch through the host */
+#define LOBSTER_SERIAL_BASE 0x7d100000ULL /* bulk console output */
+#define LOBSTER_DISK_BASE   0x7d200000ULL /* block device, LBST_DISKIMG */
+#define LOBSTER_SHARE_BASE  0x7d300000ULL /* host directory, LBST_SHARE */
+#define LOBSTER_AUDIO_BASE  0x7d400000ULL /* 16-bit mono PCM playback */
+#define LOBSTER_SYS_BASE    0x7d500000ULL /* power, clock, resolution */
+
+static void raspi5_create_at(const char *type, hwaddr base)
+{
+    DeviceState *dev = sysbus_create_simple(type, 0, NULL);
+
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+}
+
+/*
+ * One MMIO write per chunk instead of two accesses per byte through the PL011,
+ * into whose serial chardev the output goes.
+ */
+static void raspi5_create_lobster_serial(MachineState *machine)
+{
+    DeviceState *dev = sysbus_create_simple("lobster-serial", 0, NULL);
+    Object *soc = object_resolve_path_component(OBJECT(machine), "soc");
+    Object *peripherals = object_resolve_path_component(soc, "peripherals");
+    Object *uart = object_resolve_path_component(peripherals, "uart0");
+
+    if (uart && object_dynamic_cast(uart, TYPE_PL011)) {
+        object_property_set_link(OBJECT(dev), "pl011", uart, &error_abort);
+    } else {
+        warn_report("lobster-serial: PL011 not found, bulk output disabled");
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, LOBSTER_SERIAL_BASE);
+}
+
+static void raspi5_create_lobster_disk(void)
+{
+    DeviceState *dev = qdev_new("lobster-disk");
+    BlockBackend *blk = blk_by_name("lobsterdisk");
+
+    /* Through the drive property, so that qdev can request permissions */
+    if (blk && !blk_get_attached_dev(blk)) {
+        qdev_prop_set_drive_err(dev, "drive", blk, &error_fatal);
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, LOBSTER_DISK_BASE);
+}
+
+/* The VM manager passes its preferred resolution as LBST_RES=WxH */
+static void raspi5_create_lobster_sys(bool deterministic)
+{
+    DeviceState *dev = qdev_new("lobster-sys");
+    const char *res = getenv("LBST_RES");
+    unsigned int width = 0, height = 0;
+
+    if (res && sscanf(res, "%ux%u", &width, &height) == 2) {
+        qdev_prop_set_uint32(dev, "width", width);
+        qdev_prop_set_uint32(dev, "height", height);
+    }
+    if (deterministic) {
+        qdev_prop_set_bit(dev, "deterministic", true);
+        qdev_prop_set_uint64(dev, "base-epoch-secs",
+                             LOBSTER_DETERMINISTIC_EPOCH_SECS);
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, LOBSTER_SYS_BASE);
+}
+
 /* The paravirtual devices; a stock guest sees only the hardware */
 static void raspi5_create_lobster_devices(Raspi5bMachineState *s,
                                           MachineState *machine)
 {
-    /* Create and map the LobsterOS input device at 0x7d008000
-     * This MMIO device captures mouse/keyboard events from QEMU's display
-     * layer and exposes them to the guest via a ring buffer. */
-    {
-        DeviceState *input_dev = sysbus_create_simple("lobster-input", 0, NULL);
-        if (input_dev) {
-            sysbus_mmio_map(SYS_BUS_DEVICE(input_dev), 0, 0x7d008000ULL);
-        }
-    }
+    raspi5_create_at("lobster-input", LOBSTER_INPUT_BASE);
+    raspi5_create_at("lobster-net", LOBSTER_NET_BASE);
+    raspi5_create_lobster_serial(machine);
+    raspi5_create_lobster_disk();
+    raspi5_create_at("lobster-share", LOBSTER_SHARE_BASE);
+    raspi5_create_at("lobster-audio", LOBSTER_AUDIO_BASE);
+    raspi5_create_lobster_sys(s->deterministic);
+}
 
-    /* Create and map the LobsterOS network device at 0x7d009000
-     * This MMIO device provides HTTP fetch capability via host curl. */
-    {
-        DeviceState *net_dev = sysbus_create_simple("lobster-net", 0, NULL);
-        if (net_dev) {
-            sysbus_mmio_map(SYS_BUS_DEVICE(net_dev), 0, 0x7d009000ULL);
-        }
-    }
+/*
+ * For a bare metal kernel: the stub Linux gets (bootloader_aarch64 in
+ * hw/arm/boot.c), at address 0, with x0 = DTB and x1-x3 = 0.
+ */
+static void raspi5_write_baremetal_stub(struct arm_boot_info *binfo)
+{
+    static const ARMInsnFixup stub[] = {
+        { 0x580000c0 }, /* ldr x0, arg ; low 32 bits of DTB */
+        { 0xaa1f03e1 }, /* mov x1, xzr */
+        { 0xaa1f03e2 }, /* mov x2, xzr */
+        { 0xaa1f03e3 }, /* mov x3, xzr */
+        { 0x58000084 }, /* ldr x4, entry ; low 32 bits of entry */
+        { 0xd61f0080 }, /* br x4      ; Jump to the kernel entry point */
+        { 0, FIXUP_ARGPTR_LO }, /* arg: .word @DTB low */
+        { 0, FIXUP_ARGPTR_HI }, /* .word @DTB high */
+        { 0, FIXUP_ENTRYPOINT_LO }, /* entry: .word @Entry low */
+        { 0, FIXUP_ENTRYPOINT_HI }, /* .word @Entry high */
+        { 0, FIXUP_TERMINATOR }
+    };
+    hwaddr entry = binfo->entry ? binfo->entry : BAREMETAL_LOAD_ADDR;
+    uint32_t context[FIXUP_MAX];
 
-    /* Create and map the LobsterOS bulk-serial device at 0x7d100000
-     * This MMIO device lets the guest emit console output with one MMIO
-     * write per chunk instead of two MMIO ops per byte via the PL011.
-     * Output is forwarded into the PL011's serial chardev. */
-    {
-        DeviceState *ser_dev = sysbus_create_simple("lobster-serial", 0, NULL);
-        if (ser_dev) {
-            /*
-             * Resolve the SoC's PL011 UART (soc/peripherals/uart0) and link it
-             * so the bulk window forwards output into the same serial chardev.
-             */
-            Object *uart = object_resolve_path_component(
-                    object_resolve_path_component(
-                        object_resolve_path_component(OBJECT(machine), "soc"),
-                        "peripherals"),
-                    "uart0");
-            if (uart && object_dynamic_cast(uart, TYPE_PL011)) {
-                object_property_set_link(OBJECT(ser_dev), "pl011", uart,
-                                         &error_abort);
-            } else {
-                fprintf(stderr, "[lobster-serial] WARNING: PL011 not found; "
-                                "bulk serial output disabled\n");
-            }
-            sysbus_mmio_map(SYS_BUS_DEVICE(ser_dev), 0, 0x7d100000ULL);
-        }
-    }
+    context[FIXUP_ARGPTR_LO] = (uint32_t)binfo->dtb_start;
+    context[FIXUP_ARGPTR_HI] = (uint32_t)(binfo->dtb_start >> 32);
+    context[FIXUP_ENTRYPOINT_LO] = (uint32_t)entry;
+    context[FIXUP_ENTRYPOINT_HI] = (uint32_t)(entry >> 32);
 
-    /* Create and map the LobsterOS virtual disk at 0x7d200000
-     * Host-backed block device (backing image via LBST_DISKIMG env var):
-     * one MMIO command per 512-byte block, read or write. */
-    {
-        DeviceState *disk_dev = qdev_new("lobster-disk");
-        BlockBackend *disk_blk = blk_by_name("lobsterdisk");
+    /* The CPU starts at the stub */
+    binfo->entry = 0;
+    arm_write_bootloader("baremetal-bootloader", &address_space_memory, 0,
+                         stub, context);
+}
 
-        /*
-         * Bind the named backend through the drive property so qdev
-         * attaches it and the device can request its permissions.
-         */
-        if (disk_blk && !blk_get_attached_dev(disk_blk)) {
-            qdev_prop_set_drive_err(disk_dev, "drive", disk_blk,
-                                    &error_fatal);
-        }
-        sysbus_realize_and_unref(SYS_BUS_DEVICE(disk_dev), &error_fatal);
-        sysbus_mmio_map(SYS_BUS_DEVICE(disk_dev), 0, 0x7d200000ULL);
-    }
-
-    /* Create and map the LobsterOS shared folder at 0x7d300000
-     * Host-directory export (LBST_SHARE env var): stat/list/read/write
-     * over MMIO, jailed to the share root. */
-    {
-        DeviceState *share_dev = sysbus_create_simple("lobster-share", 0, NULL);
-        if (share_dev) {
-            sysbus_mmio_map(SYS_BUS_DEVICE(share_dev), 0, 0x7d300000ULL);
-        }
-    }
-
-    /* Create and map the LobsterOS audio device at 0x7d400000
-     * Guest pushes 16-bit mono PCM chunks; host plays them through
-     * QEMU's audio backend (PipeWire/ALSA/Pulse). */
-    {
-        DeviceState *audio_dev = sysbus_create_simple("lobster-audio", 0, NULL);
-        if (audio_dev) {
-            sysbus_mmio_map(SYS_BUS_DEVICE(audio_dev), 0, 0x7d400000ULL);
-        }
-    }
-
-    /* Create and map the LobsterOS system-control device at 0x7d500000
-     * Guest-initiated power off / reboot, host wall-clock time, and the
-     * VM manager's preferred resolution (LBST_RES=WxH). */
-    {
-        DeviceState *sys_dev = qdev_new("lobster-sys");
-        const char *res = getenv("LBST_RES");
-        unsigned int res_w = 0, res_h = 0;
-
-        if (res && sscanf(res, "%ux%u", &res_w, &res_h) == 2) {
-            qdev_prop_set_uint32(sys_dev, "width", res_w);
-            qdev_prop_set_uint32(sys_dev, "height", res_h);
-        }
-        if (s->deterministic) {
-            qdev_prop_set_bit(sys_dev, "deterministic", true);
-            qdev_prop_set_uint64(sys_dev, "base-epoch-secs",
-                                 LOBSTER_DETERMINISTIC_EPOCH_SECS);
-        }
-        sysbus_realize_and_unref(SYS_BUS_DEVICE(sys_dev), &error_fatal);
-        sysbus_mmio_map(SYS_BUS_DEVICE(sys_dev), 0, 0x7d500000ULL);
+/* The CPUs stay powered off until the boot process starts them */
+static void raspi5_power_off_cpus(BCM283XBaseState *soc)
+{
+    for (int i = 0; i < BCM283X_NCPUS; i++) {
+        object_property_set_bool(OBJECT(&soc->cpu[i].core),
+                                 "start-powered-off", true, &error_abort);
     }
 }
 
@@ -545,60 +560,13 @@ static void raspi5b_machine_init(MachineState *machine)
 
     raspi5_resolve_lobster_compat(s, machine, &error_fatal);
 
-    /* UART chardev connection is handled by raspi_base_machine_init via
-     * sysbus_create_simple / pl011 - do NOT manually set chardev here
-     * as it causes "chardev conflicts" errors. */
-
-    /* Keep all CPUs powered off until boot process starts them */
-    for (int cpu_idx = 0; cpu_idx < 4; cpu_idx++) {
-        object_property_set_bool(OBJECT(&((BCM283XBaseState *)soc)->cpu[cpu_idx].core), "start-powered-off", true, &error_abort);
-    }
-
-    raspi_base_machine_init(machine, (BCM283XBaseState *)soc);
+    /* raspi_base_machine_init connects the UART: no chardev set up here */
+    raspi5_power_off_cpus(&soc->parent_obj);
+    raspi_base_machine_init(machine, &soc->parent_obj);
 
     if (s->lobster_compat) {
         raspi5_create_lobster_devices(s, machine);
-    }
-
-    /*
-     * For bare-metal kernels (no arm64 Image header), write a boot stub like
-     * the Linux one, which sets up registers and jumps to the kernel.
-     */
-    if (s->lobster_compat) {
-        /* x0 = DTB, x1-x3 = 0, then branch to the kernel entry */
-        hwaddr dtb_addr = s_base->binfo.dtb_start;
-        hwaddr real_entry = s_base->binfo.entry;
-        if (real_entry == 0) {
-            real_entry = 0x80000; /* KERNEL64_LOAD_ADDR for raw images */
-        }
-
-        /* Override entry to 0 so the CPU starts at our stub at address 0 */
-        s_base->binfo.entry = 0;
-
-        /* Set up fixup context for bootloader_aarch64 */
-        uint32_t fixupcontext[FIXUP_MAX];
-        fixupcontext[FIXUP_ARGPTR_LO] = (uint32_t)dtb_addr;
-        fixupcontext[FIXUP_ARGPTR_HI] = (uint32_t)(dtb_addr >> 32);
-        fixupcontext[FIXUP_ENTRYPOINT_LO] = (uint32_t)real_entry;
-        fixupcontext[FIXUP_ENTRYPOINT_HI] = (uint32_t)(real_entry >> 32);
-
-        /* The same stub as Linux (bootloader_aarch64 in hw/arm/boot.c) */
-        static const ARMInsnFixup bootloader_aarch64[] = {
-            { 0x580000c0 }, /* ldr x0, arg ; low 32 bits of DTB */
-            { 0xaa1f03e1 }, /* mov x1, xzr */
-            { 0xaa1f03e2 }, /* mov x2, xzr */
-            { 0xaa1f03e3 }, /* mov x3, xzr */
-            { 0x58000084 }, /* ldr x4, entry ; low 32 bits of entry */
-            { 0xd61f0080 }, /* br x4      ; Jump to the kernel entry point */
-            { 0, FIXUP_ARGPTR_LO }, /* arg: .word @DTB low */
-            { 0, FIXUP_ARGPTR_HI }, /* .word @DTB high */
-            { 0, FIXUP_ENTRYPOINT_LO }, /* entry: .word @Entry low */
-            { 0, FIXUP_ENTRYPOINT_HI }, /* .word @Entry high */
-            { 0, FIXUP_TERMINATOR }
-        };
-
-        arm_write_bootloader("baremetal-bootloader", &address_space_memory, 0,
-                             bootloader_aarch64, fixupcontext);
+        raspi5_write_baremetal_stub(&s_base->binfo);
     }
 }
 

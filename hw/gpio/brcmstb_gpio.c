@@ -26,7 +26,9 @@ static uint32_t brcmstb_gpio_pins(BrcmstbGPIOState *s, int bank)
 {
     uint32_t *r = s->regs[bank];
 
-    return (r[GIO_DATA] & ~r[GIO_IODIR]) | (s->ext[bank] & r[GIO_IODIR]);
+    uint32_t driven = r[GIO_DATA] & ~r[GIO_IODIR];
+
+    return driven | (s->ext[bank] & r[GIO_IODIR]);
 }
 
 /* Level interrupts stay pending for as long as the line is at that level */
