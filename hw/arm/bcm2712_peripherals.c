@@ -20,7 +20,6 @@
 // #include "hw/pci-host/bcm_pcie.h"
 // #include "trace.h"
 #include "hw/misc/bcm2835_thermal.h"
-#include "hw/misc/bcm2835_rng.h"
 #include "hw/misc/bcm2835_powermgt.h"
 
 /* Lower peripheral base address on the VC (GPU) system bus */
@@ -84,7 +83,6 @@
 
 #define TYPE_BCM2712_RP1 "bcm2712-rp1"
 #define RNG200_OFFSET      0x1208000  /* rng@7d208000 - matches DTB */
-#define RNG200_SIZE        0x28
 #define BRDG_OFFSET_2712   0x620000
 #define CLOCK_ISP_OFFSET   0x630000
 #define HDMI0_OFFSET       0x700000
@@ -534,8 +532,8 @@ static void bcm2712_peripherals_realize(DeviceState *dev, Error **errp)
     memory_region_add_subregion(&s_base->peri_mr, THERMAL_OFFSET,
                                 sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->thermal), 0));
 
-    /* RNG (BCM2835 compatible) */
-    object_initialize_child(OBJECT(dev), "rng", &s->rng, TYPE_BCM2835_RNG);
+    /* RNG200: rng@7d208000, brcm,bcm2711-rng200 */
+    object_initialize_child(OBJECT(dev), "rng", &s->rng, TYPE_BCM2712_RNG200);
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->rng), errp)) {
         return;
     }
@@ -558,7 +556,6 @@ static void bcm2712_peripherals_realize(DeviceState *dev, Error **errp)
     create_unimp(s_base, &s->gpio1, "bcm2712-gpio1", GPIO1_OFFSET, GPIO1_SIZE);
     create_unimp(s_base, &s->pinctrl, "bcm2712-pinctrl", PINCTRL_OFFSET, PINCTRL_SIZE);
     create_unimp(s_base, &s->aon_pinctrl, "bcm2712-aon-pinctrl", AON_PINCTRL_OFFSET, AON_PINCTRL_SIZE);
-    create_unimp(s_base, &s->rng200, "bcm2712-rng200", RNG200_OFFSET, RNG200_SIZE);
 
     /* DMA remap region: 0xc0000000 -> 0x00000000 (30-bit DMA).
      * Real RAM is mapped into system memory with the default priority 0,

@@ -9,6 +9,7 @@
 #ifndef BCM2712_PERIPHERALS_H
 #define BCM2712_PERIPHERALS_H
 
+#include "hw/misc/bcm2712_rng200.h"
 #include "hw/arm/bcm2835_peripherals.h"
 #include "hw/arm/bcm2712_rp1.h"
 #include "hw/arm/bcm2712_v3d.h"
@@ -199,7 +200,6 @@ struct BCM2712PeripheralState {
     UnimplementedDeviceState gpio1;            /* gpio@7d517c00 - brcm,brcmstb-gpio */
     UnimplementedDeviceState pinctrl;          /* pinctrl@7d504100 - brcm,bcm2712-pinctrl */
     UnimplementedDeviceState aon_pinctrl;      /* pinctrl@7d510700 - brcm,bcm2712-aon-pinctrl */
-    UnimplementedDeviceState rng200;           /* rng@7d208000 - brcm,bcm2711-rng200 */
 
     /* DMA remap region */
     MemoryRegion dma_remap_mr;
@@ -217,7 +217,7 @@ struct BCM2712PeripheralState {
     /* Thermal sensor (BCM2835 compatible) */
     Bcm2835ThermalState thermal;
     /* RNG (BCM2835 compatible) */
-    BCM2835RngState rng;
+    BCM2712Rng200State rng;                  /* rng@7d208000 */
     /* Power management (BCM2835 compatible) - uses base class */
 
     /* Unimplemented device placeholders */
