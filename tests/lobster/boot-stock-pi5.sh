@@ -75,6 +75,10 @@ while kill -0 "$qemu_pid" 2>/dev/null; do
     sleep "$POLL_SECONDS"
 done
 
+# The verdict is only worth something if the emulator survived the window
+emulator_alive=false
+kill -0 "$qemu_pid" 2>/dev/null && emulator_alive=true
+
 status=0
 # check <name> <command...>
 check() {
@@ -93,6 +97,7 @@ not_seen() {
     ! seen "$1"
 }
 
+check "emulator still running" "$emulator_alive"
 check "A kernel log on uart10" seen "Linux version"
 check "B four processors online" seen "SMP: Total of 4 processors activated"
 check "C initramfs reached" seen "$INITRAMFS_RE"
