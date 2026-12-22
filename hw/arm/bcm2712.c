@@ -270,7 +270,13 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     for (i = 0; i < 4; i++) {
         ARMCPU *cpu = ARM_CPU(&s_base->cpu[i].core);
 
-        object_property_set_int(OBJECT(cpu), "mp-affinity", i, &error_abort);
+        /*
+         * /cpus/cpu@N has reg = N << 8 (the core number is in Aff1), which
+         * is what Linux passes to PSCI CPU_ON.  LobsterOS reads Aff0.
+         */
+        object_property_set_int(OBJECT(cpu), "mp-affinity",
+                                s->lobster_compat ? i : i << ARM_AFF1_SHIFT,
+                                &error_abort);
         if (object_property_find(OBJECT(cpu), "reset-cbar")) {
             object_property_set_int(OBJECT(cpu), "reset-cbar",
                                     BCM2712_GIC_CPU_BASE, &error_abort);

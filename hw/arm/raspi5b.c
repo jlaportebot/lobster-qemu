@@ -23,6 +23,8 @@
 #include "hw/char/pl011.h"
 #include "chardev/char-fe.h"
 #include "system/system.h"
+#include "target/arm/cpu-qom.h"
+#include "target/arm/multiprocessing.h"
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
 #include "hw/sysbus.h"
@@ -184,6 +186,23 @@ static void raspi5_add_high_memory(const struct arm_boot_info *info, void *fdt)
     }
 }
 
+/*
+ * KVM numbers the cores itself (Aff0 = vCPU id), so the in-kernel PSCI only
+ * knows those numbers: describe the CPUs as they are.  Under TCG they already
+ * match the device tree and nothing changes.
+ */
+static void raspi5_set_cpu_reg(void *fdt)
+{
+    CPUState *cs;
+
+    CPU_FOREACH(cs) {
+        g_autofree char *node = g_strdup_printf("/cpus/cpu@%d", cs->cpu_index);
+
+        qemu_fdt_setprop_cell(fdt, node, "reg",
+                              arm_cpu_mp_affinity(ARM_CPU(cs)));
+    }
+}
+
 static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
 {
     const RaspiBaseMachineState *base =
@@ -194,6 +213,7 @@ static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
      * over: only memory, chosen and psci change.
      */
     if (!RASPI5B_MACHINE(base)->lobster_compat) {
+        raspi5_set_cpu_reg(fdt);
         raspi5_add_high_memory(info, fdt);
         return;
     }
