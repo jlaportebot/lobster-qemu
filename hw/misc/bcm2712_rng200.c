@@ -15,6 +15,7 @@
 #include "migration/vmstate.h"
 
 #define RNG_TOTAL_BIT_COUNT 0x0c
+#define RNG_INT_STATUS      0x18
 #define RNG_FIFO_DATA       0x20
 #define RNG_FIFO_COUNT      0x24
 
@@ -47,6 +48,10 @@ static void bcm2712_rng200_write(void *opaque, hwaddr offset,
 {
     BCM2712Rng200State *s = opaque;
 
+    if (offset == RNG_INT_STATUS) {
+        s->regs[offset / sizeof(uint32_t)] &= ~value; /* write one to clear */
+        return;
+    }
     s->regs[offset / sizeof(uint32_t)] = value;
 }
 
