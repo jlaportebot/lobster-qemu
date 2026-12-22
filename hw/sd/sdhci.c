@@ -248,6 +248,7 @@ static void sdhci_set_inserted(DeviceState *dev, bool level)
     SDHCIState *s = (SDHCIState *)dev;
 
     trace_sdhci_set_inserted(level ? "insert" : "eject");
+    qemu_set_irq(s->card_inserted, level);
     if ((s->norintsts & SDHC_NIS_REMOVE) && level) {
         /* Give target some time to notice card ejection */
         timer_mod(s->insert_timer,
@@ -1572,6 +1573,8 @@ static void sdhci_sysbus_init(Object *obj)
     SDHCIState *s = SYSBUS_SDHCI(obj);
 
     sdhci_initfn(s);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->card_inserted,
+                             "card-inserted", 1);
 }
 
 static void sdhci_sysbus_finalize(Object *obj)

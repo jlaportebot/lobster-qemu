@@ -14,6 +14,7 @@
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
 #include "hw/misc/unimp.h"
+#include "hw/irq.h"
 #include "hw/intc/arm_gic.h"
 #include "hw/arm/bcm2712_peripherals.h"
 #include "hw/boards.h"
@@ -48,12 +49,27 @@
 #define PPI_LOBSTER_VIRT_TIMER 14
 #define PPI_LOBSTER_HYP_TIMER 15
 
-/* /soc@107c000000 ranges: child address 0 is at CPU address 0x1000000000 */
+/*
+ * /soc@107c000000 ranges put child address 0 at CPU address 0x1000000000, so
+ * the unit address 0x107c000000 is where the peripherals at 0x7c000000 appear.
+ */
 #define BCM2712_SCB_BASE 0x107c000000ULL
 
-/* The /axi children modelled so far end below the PCIe RC and MMC registers */
+/*
+ * Catch-all for the low /axi and /soc registers (IOMMUs, DMA, PCIe root
+ * complexes, MMC, reset); V3D at 0x1002000000 and above is outside it.
+ */
 #define BCM2712_AXI_BASE 0x1000000000ULL
 #define BCM2712_AXI_SIZE 0x02000000ULL
+
+/* mmc@fff000 and mmc@1100000: "host" at the node address, "cfg" above it */
+#define BCM2712_SDHCI_SD_BASE   0x1000fff000ULL
+#define BCM2712_SDHCI_SDIO_BASE 0x1001100000ULL
+#define BCM2712_SDHCI_CFG_OFFSET 0x400
+#define GIC_SPI_INTERRUPT_SDHCI_SD   273
+#define GIC_SPI_INTERRUPT_SDHCI_SDIO 274
+/* cd-gpios of mmc@fff000: gpio@7d517c00 line 5, active low */
+#define BCM2712_SD_CDET_N_LINE 5
 
 #define BCM2712_MBOX_OFFSET 0x13880
 #define BCM2712_MBOX_SIZE 0x40
@@ -164,6 +180,47 @@ static void bcm2712_map_identity_dma(BCM2712State *s)
                                         BCM2712_DMA_IDENTITY_PRIORITY);
 }
 
+static bool bcm2712_realize_sdhci(BCM2712State *s, BCM2712SDHCIState *sdhci,
+                                  const char *name, hwaddr base, int spi,
+                                  Error **errp)
+{
+    SysBusDevice *sbd;
+
+    object_initialize_child(OBJECT(s), name, sdhci, TYPE_BCM2712_SDHCI);
+    sbd = SYS_BUS_DEVICE(sdhci);
+    if (!sysbus_realize(sbd, errp)) {
+        return false;
+    }
+    sysbus_mmio_map(sbd, 0, base);
+    sysbus_mmio_map(sbd, 1, base + BCM2712_SDHCI_CFG_OFFSET);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(DEVICE(&s->gic), spi));
+    return true;
+}
+
+/*
+ * The controllers of the device tree.  A stock kernel gets the card on the
+ * real SD slot, so the invented emmc2 window LobsterOS uses goes away.
+ */
+static bool bcm2712_realize_mmc(BCM2712State *s, Error **errp)
+{
+    BCM2712PeripheralState *ps = &s->peripherals;
+
+    if (!bcm2712_realize_sdhci(s, &s->sdhci_sd, "sdhci-sd",
+                               BCM2712_SDHCI_SD_BASE,
+                               GIC_SPI_INTERRUPT_SDHCI_SD, errp) ||
+        !bcm2712_realize_sdhci(s, &s->sdhci_sdio, "sdhci-sdio",
+                               BCM2712_SDHCI_SDIO_BASE,
+                               GIC_SPI_INTERRUPT_SDHCI_SDIO, errp)) {
+        return false;
+    }
+    qdev_connect_gpio_out_named(DEVICE(&s->sdhci_sd), "card-inserted", 0,
+        qemu_irq_invert(qdev_get_gpio_in(DEVICE(&ps->gpio1),
+                                         BCM2712_SD_CDET_N_LINE)));
+    memory_region_set_enabled(
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ps->emmc2), 0), false);
+    return true;
+}
+
 static void bcm2712_init(Object *obj)
 {
     BCM2712State *s = BCM2712(obj);
@@ -211,10 +268,6 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->peripherals), errp)) {
         return;
     }
-
-    /* Add sd-bus alias after peripherals realize */
-    object_property_add_alias(OBJECT(dev), "sd-bus",
-                              OBJECT(&s->peripherals), "sd-bus");
 
     /* Unmap the peripherals container from system_memory if sysbus
      * auto-mapped it, then remap at the correct BCM2712 address. */
@@ -339,6 +392,15 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
 
     gicdev = DEVICE(&s->gic);
 
+    /* One SD card, one owner: the "sd-bus" the board plugs it into */
+    if (!s->lobster_compat && !bcm2712_realize_mmc(s, errp)) {
+        return;
+    }
+    object_property_add_alias(OBJECT(dev), "sd-bus",
+                              s->lobster_compat ? OBJECT(&s->peripherals)
+                                                : OBJECT(&s->sdhci_sd),
+                              "sd-bus");
+
     /* Connect CPUs to the GIC */
     for (i = 0; i < 4; i++) {
         ARMCPU *cpu = ARM_CPU(&s_base->cpu[i].core);
@@ -397,9 +459,11 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     sysbus_connect_irq(SYS_BUS_DEVICE(&ps_base->spi[0]), 0,
                        qdev_get_gpio_in(gicdev, GIC_SPI_INTERRUPT_SPI));
 
-    /* EMMC2 */
-    sysbus_connect_irq(SYS_BUS_DEVICE(&ps->emmc2), 0,
-                       qdev_get_gpio_in(gicdev, GIC_SPI_INTERRUPT_EMMC2));
+    /* EMMC2: its SPI is the Wi-Fi SDIO controller's in the device tree */
+    if (s->lobster_compat) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ps->emmc2), 0,
+                           qdev_get_gpio_in(gicdev, GIC_SPI_INTERRUPT_EMMC2));
+    }
 
     /* XHCI USB 3.0 controller interrupt - connected to GIC */
     sysbus_connect_irq(SYS_BUS_DEVICE(&ps->xhci), 0,

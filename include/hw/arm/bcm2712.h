@@ -12,6 +12,7 @@
 #include "hw/arm/bcm2836.h"
 #include "hw/arm/bcm2712_peripherals.h"
 #include "hw/intc/arm_gic.h"
+#include "hw/sd/bcm2712_sdhci.h"
 
 /* BCM2712 Peripheral base addresses */
 #define BCM2712_PERI_BASE 0x7c000000
@@ -55,6 +56,9 @@ struct BCM2712State {
     MemoryRegion scb_alias_mr; /* peripherals at their /soc address */
     MemoryRegion mbox_alias_mr;
     MemoryRegion dma_identity_mr; /* 1:1 view of RAM for the firmware */
+    /* Stock kernels only: the SD card slot and the Wi-Fi SDIO bus */
+    BCM2712SDHCIState sdhci_sd;
+    BCM2712SDHCIState sdhci_sdio;
     bool lobster_compat; /* interrupt wiring LobsterOS was written against */
 };
 

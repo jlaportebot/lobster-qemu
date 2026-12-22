@@ -10,6 +10,7 @@
 #define BCM2712_PERIPHERALS_H
 
 #include "hw/misc/bcm2712_rng200.h"
+#include "hw/gpio/brcmstb_gpio.h"
 #include "hw/arm/bcm2835_peripherals.h"
 #include "hw/arm/bcm2712_rp1.h"
 #include "hw/arm/bcm2712_v3d.h"
@@ -196,8 +197,8 @@ struct BCM2712PeripheralState {
     UnimplementedDeviceState l2_intc_hdmi1;  /* intc@7d508380 - brcm,bcm7271-l2-intc */
     UnimplementedDeviceState l2_intc_hdmi2;  /* intc@7d508400 - brcm,bcm7271-l2-intc */
     UnimplementedDeviceState l2_intc_gpio;   /* intc@7d517b00 - brcm,bcm7271-l2-intc */
-    UnimplementedDeviceState gpio0;            /* gpio@7d508500 - brcm,brcmstb-gpio */
-    UnimplementedDeviceState gpio1;            /* gpio@7d517c00 - brcm,brcmstb-gpio */
+    BrcmstbGPIOState gpio0;                  /* gpio@7d508500 */
+    BrcmstbGPIOState gpio1;                  /* gpio@7d517c00 */
     UnimplementedDeviceState pinctrl;          /* pinctrl@7d504100 - brcm,bcm2712-pinctrl */
     UnimplementedDeviceState aon_pinctrl;      /* pinctrl@7d510700 - brcm,bcm2712-aon-pinctrl */
 

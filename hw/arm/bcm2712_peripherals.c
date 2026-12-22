@@ -60,9 +60,7 @@
 #define L2_INTC_HDMI2_OFFSET  0x1508400
 #define L2_INTC_GPIO_OFFSET   0x1517b00
 #define GPIO0_OFFSET          0x1508500  /* gpio@7d508500 */
-#define GPIO0_SIZE            0x40
 #define GPIO1_OFFSET          0x1517c00  /* gpio@7d517c00 */
-#define GPIO1_SIZE            0x40
 #define PINCTRL_OFFSET        0x1504100  /* pinctrl@7d504100 */
 #define PINCTRL_SIZE          0x30
 #define AON_PINCTRL_OFFSET    0x1510700  /* pinctrl@7d510700 */
@@ -99,6 +97,9 @@ static void bcm2712_peripherals_init(Object *obj)
 
     /* EMMC2 */
     object_initialize_child(obj, "emmc2", &s->emmc2, TYPE_SYSBUS_SDHCI);
+
+    object_initialize_child(obj, "gpio0", &s->gpio0, TYPE_BRCMSTB_GPIO);
+    object_initialize_child(obj, "gpio1", &s->gpio1, TYPE_BRCMSTB_GPIO);
 
     /* RP1 I/O controller */
     object_initialize_child(obj, "rp1", &s->rp1, TYPE_BCM2712_RP1);
@@ -552,8 +553,15 @@ static void bcm2712_peripherals_realize(DeviceState *dev, Error **errp)
     create_unimp(s_base, &s->l2_intc_hdmi1, "bcm2712-l2-intc-hdmi1", L2_INTC_HDMI1_OFFSET, L2_INTC_SIZE);
     create_unimp(s_base, &s->l2_intc_hdmi2, "bcm2712-l2-intc-hdmi2", L2_INTC_HDMI2_OFFSET, L2_INTC_SIZE);
     create_unimp(s_base, &s->l2_intc_gpio, "bcm2712-l2-intc-gpio", L2_INTC_GPIO_OFFSET, L2_INTC_SIZE);
-    create_unimp(s_base, &s->gpio0, "bcm2712-gpio0", GPIO0_OFFSET, GPIO0_SIZE);
-    create_unimp(s_base, &s->gpio1, "bcm2712-gpio1", GPIO1_OFFSET, GPIO1_SIZE);
+    /* brcmstb GPIO: card detect and SD supplies are on gpio1 */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->gpio0), errp) ||
+        !sysbus_realize(SYS_BUS_DEVICE(&s->gpio1), errp)) {
+        return;
+    }
+    memory_region_add_subregion(&s_base->peri_mr, GPIO0_OFFSET,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->gpio0), 0));
+    memory_region_add_subregion(&s_base->peri_mr, GPIO1_OFFSET,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->gpio1), 0));
     create_unimp(s_base, &s->pinctrl, "bcm2712-pinctrl", PINCTRL_OFFSET, PINCTRL_SIZE);
     create_unimp(s_base, &s->aon_pinctrl, "bcm2712-aon-pinctrl", AON_PINCTRL_OFFSET, AON_PINCTRL_SIZE);
 

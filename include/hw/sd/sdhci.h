@@ -49,6 +49,8 @@ struct SDHCIState {
     QEMUTimer *insert_timer;       /* timer for 'changing' sd card. */
     QEMUTimer *transfer_timer;
     qemu_irq irq;
+    /* High while a card is in the slot, for a board's card detect line */
+    qemu_irq card_inserted;
 
     /* Registers cleared on reset */
     uint32_t sdmasysad;    /* SDMA System Address register */
