@@ -24,6 +24,7 @@
 #include "hw/char/pl011.h"
 #include "chardev/char-fe.h"
 #include "system/system.h"
+#include "system/kvm.h"
 #include "target/arm/cpu-qom.h"
 #include "target/arm/multiprocessing.h"
 #include "hw/qdev-properties.h"
@@ -226,6 +227,21 @@ static void raspi5_set_cpu_reg(void *fdt)
     }
 }
 
+/*
+ * Under KVM the emulated devices access RAM through the host's cacheable
+ * mapping.  A guest that believes them non-coherent maps descriptor tables and
+ * mailbox buffers uncached, and on cores without stage 2 forced write-back
+ * (Cortex-A76) the two views differ: the SD controller then reads stale
+ * descriptors.  Declare DMA coherent, as the virt board does.  TCG has no
+ * caches, so its tree stays as it is.
+ */
+static void raspi5_set_dma_coherent(void *fdt)
+{
+    if (kvm_enabled()) {
+        qemu_fdt_setprop(fdt, "/", "dma-coherent", NULL, 0);
+    }
+}
+
 static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
 {
     const RaspiBaseMachineState *base =
@@ -238,6 +254,7 @@ static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
     if (!RASPI5B_MACHINE(base)->lobster_compat) {
         raspi5_set_cpu_reg(fdt);
         raspi5_add_high_memory(info, fdt);
+        raspi5_set_dma_coherent(fdt);
         return;
     }
 
