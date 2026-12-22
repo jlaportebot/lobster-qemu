@@ -12,6 +12,7 @@
 #include "hw/arm/bcm2712.h"
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
+#include "hw/misc/unimp.h"
 #include "hw/intc/arm_gic.h"
 #include "hw/arm/bcm2712_peripherals.h"
 #include "hw/boards.h"
@@ -46,8 +47,12 @@
 #define PPI_LOBSTER_VIRT_TIMER 14
 #define PPI_LOBSTER_HYP_TIMER 15
 
-/* SCB bus base address (high peripherals) */
+/* /soc@107c000000 ranges: child address 0 is at CPU address 0x1000000000 */
 #define BCM2712_SCB_BASE 0x107c000000ULL
+
+/* The /axi children modelled so far end below the PCIe RC and MMC registers */
+#define BCM2712_AXI_BASE 0x1000000000ULL
+#define BCM2712_AXI_SIZE 0x02000000ULL
 
 static void bcm2712_gic_set_irq(void *opaque, int irq, int level)
 {
@@ -101,6 +106,25 @@ static void bcm2712_connect_timers(BCM2712State *s, ARMCPU *cpu, int n)
                               qdev_get_gpio_in(gicdev,
                                                PPI(n, PPI_HYPVIRT_TIMER)));
     }
+}
+
+/*
+ * Put the peripherals where the device tree says they are.  Anything a driver
+ * touches in these two buses that is not modelled reads as zero and is logged
+ * with -d unimp, instead of raising an external abort.
+ */
+static void bcm2712_map_dt_windows(BCM2712State *s)
+{
+    BCMSocPeripheralBaseState *ps = BCM_SOC_PERIPHERALS_BASE(&s->peripherals);
+
+    memory_region_init_alias(&s->scb_alias_mr, OBJECT(s), "bcm2712-scb",
+                             &ps->peri_mr, 0, BCM2712_PERI_SIZE);
+    memory_region_add_subregion(&s->sysbus_mr, 0, &s->scb_alias_mr);
+
+    create_unimplemented_device("bcm2712-soc", BCM2712_SCB_BASE,
+                                BCM2712_PERI_SIZE);
+    create_unimplemented_device("bcm2712-axi", BCM2712_AXI_BASE,
+                                BCM2712_AXI_SIZE);
 }
 
 static void bcm2712_init(Object *obj)
@@ -183,8 +207,7 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->peripherals), 0,
                              BCM2712_PERI_BASE, 1);
 
-    /* TODO: Re-enable SCB peripheral alias and IPA40 dummy after
-     * resolving memory region container assertion. */
+    bcm2712_map_dt_windows(s);
 
     /* Add dummy region at top of 40-bit IPA space (1TB - 4KB) to force
      * AddressSpace flat map to cover full 40-bit IPA range.

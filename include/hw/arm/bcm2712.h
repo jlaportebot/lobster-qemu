@@ -52,6 +52,7 @@ struct BCM2712State {
     BCM2712PeripheralState peripherals;
     GICState gic;
     MemoryRegion sysbus_mr; /* For SCB bus mapping */
+    MemoryRegion scb_alias_mr; /* peripherals at their /soc address */
     bool lobster_compat; /* interrupt wiring LobsterOS was written against */
 };
 
