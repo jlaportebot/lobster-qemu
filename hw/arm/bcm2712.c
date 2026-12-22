@@ -11,6 +11,7 @@
 #include "qemu/module.h"
 #include "hw/arm/bcm2712.h"
 #include "hw/sysbus.h"
+#include "hw/qdev-properties.h"
 #include "hw/intc/arm_gic.h"
 #include "hw/arm/bcm2712_peripherals.h"
 #include "hw/boards.h"
@@ -28,11 +29,22 @@
 #define GIC_SPI_INTERRUPT_I2C 117
 #define GIC_SPI_INTERRUPT_SPI 118
 
-/* PPI assignments for Cortex-A76 */
-#define PPI_TIMER 13
-#define PPI_VTIMER 14
-#define PPI_HYP_TIMER 15
+/*
+ * Timer PPIs from the /timer node of bcm2712-rpi-5-b.dtb, in its order:
+ * secure, non-secure physical, virtual, hypervisor.
+ */
+#define PPI_SEC_TIMER 13
+#define PPI_PHYS_TIMER 14
+#define PPI_VIRT_TIMER 11
+#define PPI_HYP_TIMER 10
+/* The EL2 virtual timer (VHE) is not in the device tree: architected PPI */
+#define PPI_HYPVIRT_TIMER 12
 #define PPI_MAINTENANCE 9
+
+/* LobsterOS takes CNTP on PPI 13 and CNTV on PPI 14 */
+#define PPI_LOBSTER_PHYS_TIMER 13
+#define PPI_LOBSTER_VIRT_TIMER 14
+#define PPI_LOBSTER_HYP_TIMER 15
 
 /* SCB bus base address (high peripherals) */
 #define BCM2712_SCB_BASE 0x107c000000ULL
@@ -44,22 +56,50 @@ static void bcm2712_gic_set_irq(void *opaque, int irq, int level)
 }
 
 /*
- * Needs the CPUs realized and the in-kernel GIC created.  KVM would raise
- * the physical/virtual timers on the architected INTIDs 30/27; the guest is
- * wired for the TCG layout (PPI_TIMER/PPI_VTIMER), so move them there.
+ * Needs the CPUs realized and the in-kernel GIC created.  KVM raises the
+ * physical/virtual timers on INTIDs 30/27, as the device tree says; LobsterOS
+ * is wired for its own layout, so move them there for it.
  */
-static void bcm2712_kvm_cpu_post_init(BCM283XBaseState *s_base)
+static void bcm2712_kvm_cpu_post_init(BCM2712State *s)
 {
+    BCM283XBaseState *s_base = BCM283X_BASE(s);
+
     for (int i = 0; i < 4; i++) {
         ARMCPU *cpu = ARM_CPU(&s_base->cpu[i].core);
 
-        kvm_arm_timer_set_irq(cpu, true, GIC_NR_SGIS + PPI_TIMER);
-        kvm_arm_timer_set_irq(cpu, false, GIC_NR_SGIS + PPI_VTIMER);
+        if (s->lobster_compat) {
+            kvm_arm_timer_set_irq(cpu, true,
+                                  GIC_NR_SGIS + PPI_LOBSTER_PHYS_TIMER);
+            kvm_arm_timer_set_irq(cpu, false,
+                                  GIC_NR_SGIS + PPI_LOBSTER_VIRT_TIMER);
+        }
         if (!cpu->has_pmu) {
             continue;
         }
         kvm_arm_pmu_set_irq(cpu, GIC_NR_SGIS + VIRTUAL_PMU_IRQ);
         kvm_arm_pmu_init(cpu);
+    }
+}
+
+static void bcm2712_connect_timers(BCM2712State *s, ARMCPU *cpu, int n)
+{
+    DeviceState *gicdev = DEVICE(&s->gic);
+    int phys = s->lobster_compat ? PPI_LOBSTER_PHYS_TIMER : PPI_PHYS_TIMER;
+    int virt = s->lobster_compat ? PPI_LOBSTER_VIRT_TIMER : PPI_VIRT_TIMER;
+    int hyp = s->lobster_compat ? PPI_LOBSTER_HYP_TIMER : PPI_HYP_TIMER;
+
+    qdev_connect_gpio_out(DEVICE(cpu), GTIMER_PHYS,
+                          qdev_get_gpio_in(gicdev, PPI(n, phys)));
+    qdev_connect_gpio_out(DEVICE(cpu), GTIMER_VIRT,
+                          qdev_get_gpio_in(gicdev, PPI(n, virt)));
+    qdev_connect_gpio_out(DEVICE(cpu), GTIMER_HYP,
+                          qdev_get_gpio_in(gicdev, PPI(n, hyp)));
+    if (!s->lobster_compat) {
+        qdev_connect_gpio_out(DEVICE(cpu), GTIMER_SEC,
+                              qdev_get_gpio_in(gicdev, PPI(n, PPI_SEC_TIMER)));
+        qdev_connect_gpio_out(DEVICE(cpu), GTIMER_HYPVIRT,
+                              qdev_get_gpio_in(gicdev,
+                                               PPI(n, PPI_HYPVIRT_TIMER)));
     }
 }
 
@@ -250,13 +290,7 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
                                                 PPI(i, PPI_MAINTENANCE)));
         }
 
-        /* Connect timers */
-        qdev_connect_gpio_out(DEVICE(cpu), GTIMER_PHYS,
-                              qdev_get_gpio_in(gicdev, PPI(i, PPI_TIMER)));
-        qdev_connect_gpio_out(DEVICE(cpu), GTIMER_VIRT,
-                              qdev_get_gpio_in(gicdev, PPI(i, PPI_VTIMER)));
-        qdev_connect_gpio_out(DEVICE(cpu), GTIMER_HYP,
-                              qdev_get_gpio_in(gicdev, PPI(i, PPI_HYP_TIMER)));
+        bcm2712_connect_timers(s, cpu, i);
 
         if (kvm_enabled() && object_property_find(OBJECT(cpu), "pmu")) {
             qdev_connect_gpio_out_named(DEVICE(cpu), "pmu-interrupt", 0,
@@ -266,7 +300,7 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     }
 
     if (kvm_enabled()) {
-        bcm2712_kvm_cpu_post_init(s_base);
+        bcm2712_kvm_cpu_post_init(s);
     }
 
     /* Connect peripherals to GIC */
@@ -342,6 +376,10 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     qdev_pass_gpios(DEVICE(&s->gic), DEVICE(&s->peripherals), NULL);
 }
 
+static const Property bcm2712_properties[] = {
+    DEFINE_PROP_BOOL("lobster-compat", BCM2712State, lobster_compat, false),
+};
+
 static void bcm2712_class_init(ObjectClass *oc, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
@@ -355,6 +393,7 @@ static void bcm2712_class_init(ObjectClass *oc, void *data)
     bc_base->clusterid = 0x0;
     dc->realize = bcm2712_realize;
     dc->desc = "BCM2712 SoC (Raspberry Pi 5)";
+    device_class_set_props(dc, bcm2712_properties);
 }
 
 static const TypeInfo bcm2712_type = {

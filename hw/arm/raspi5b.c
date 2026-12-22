@@ -347,6 +347,8 @@ static void raspi5b_machine_init(MachineState *machine)
     object_initialize_child(OBJECT(machine), "soc", soc,
                             board_soc_type(mc->board_rev));
 
+    qdev_prop_set_bit(DEVICE(soc), "lobster-compat", s->lobster_compat);
+
     /* UART chardev connection is handled by raspi_base_machine_init via
      * sysbus_create_simple / pl011 - do NOT manually set chardev here
      * as it causes "chardev conflicts" errors. */
