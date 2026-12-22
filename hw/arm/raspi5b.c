@@ -155,6 +155,20 @@ static bool raspi5_verbose_dt(const struct arm_boot_info *info)
     return RASPI5B_MACHINE(base)->verbose_dt;
 }
 
+static bool raspi5_is_gzip(const char *filename)
+{
+    uint8_t magic[2] = { 0 };
+    FILE *file = fopen(filename, "rb");
+    size_t got;
+
+    if (!file) {
+        return false; /* the kernel loader reports unreadable files */
+    }
+    got = fread(magic, 1, sizeof(magic), file);
+    fclose(file);
+    return got == sizeof(magic) && magic[0] == 0x1f && magic[1] == 0x8b;
+}
+
 /* Stock kernels (kernel_2712.img) are gzip files around an arm64 Image */
 static bool raspi5_is_arm64_image(const char *filename)
 {
@@ -165,6 +179,12 @@ static bool raspi5_is_arm64_image(const char *filename)
                                      &data);
     if (size < 0) {
         gsize raw_size;
+
+        /* A damaged archive must not be run as if it were bare metal code */
+        if (raspi5_is_gzip(filename)) {
+            error_report("raspi5b: cannot decompress kernel '%s'", filename);
+            exit(1);
+        }
 
         if (!g_file_get_contents(filename, (gchar **)&data, &raw_size, NULL)) {
             return false;
