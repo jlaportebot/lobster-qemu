@@ -15,6 +15,7 @@
 #include "qemu/module.h"
 #include "qemu/log.h"
 #include "hw/arm/bcm2712_mip_msi.h"
+#include "migration/vmstate.h"
 
 /*
  * Registers as named by drivers/irqchip/irq-bcm2712-mip.c.  They only hold
@@ -68,6 +69,25 @@ static void bcm2712_mip_msi_realize(DeviceState *dev, Error **errp)
     qdev_init_gpio_out(dev, irqs, 64);
 }
 
+/* The registers read as zero until the driver programs them */
+static void bcm2712_mip_msi_reset(DeviceState *dev)
+{
+    BCM2712MIPMSIState *s = BCM2712_MIP_MSI(dev);
+
+    memset(s->regs, 0, sizeof(s->regs));
+}
+
+static const VMStateDescription vmstate_bcm2712_mip_msi = {
+    .name = TYPE_BCM2712_MIP_MSI,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, BCM2712MIPMSIState,
+                             BCM2712_MIP_MSI_REGS_SIZE / sizeof(uint32_t)),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const Property bcm2712_mip_msi_props[] = {
     DEFINE_PROP_UINT32("spi-base", BCM2712MIPMSIState, spi_base, 0),
     DEFINE_PROP_UINT32("num-spis", BCM2712MIPMSIState, numSpi, 64),
@@ -79,6 +99,8 @@ static void bcm2712_mip_msi_class_init(ObjectClass *oc, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     dc->realize = bcm2712_mip_msi_realize;
+    dc->vmsd = &vmstate_bcm2712_mip_msi;
+    device_class_set_legacy_reset(dc, bcm2712_mip_msi_reset);
     device_class_set_props(dc, bcm2712_mip_msi_props);
 }
 
