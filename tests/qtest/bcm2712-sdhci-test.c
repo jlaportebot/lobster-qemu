@@ -375,6 +375,24 @@ static void test_past_end(const void *opaque)
 }
 
 /* CMD23 ends the card's transfer before the host's block count is used up */
+/* CMD32, CMD33 and CMD38: erased blocks read as 0, their neighbours stay */
+static void test_erase(const void *opaque)
+{
+    const uint32_t sizes[] = { 8 * BLOCK };
+    g_autofree uint8_t *data = pattern(8 * BLOCK, 7);
+    Card card;
+
+    card_start(&card, *(const uint64_t *)opaque);
+    adma_transfer(&card, 8, sizes, 1, data, false);
+    command(&card, 32, card_arg(&card, 10), RSP_48);
+    command(&card, 33, card_arg(&card, 13), RSP_48);
+    command(&card, 38, 0, RSP_48_BUSY);
+    qtest_clock_step(card.qts, STEP_NS);
+    memset(data + 2 * BLOCK, 0, 4 * BLOCK);
+    assert_file(&card, 8 * BLOCK, data, 8 * BLOCK);
+    card_stop(&card);
+}
+
 static void test_block_count(const void *opaque)
 {
     static const uint32_t sizes[] = { 4 * BLOCK };
@@ -413,5 +431,7 @@ int main(int argc, char **argv)
     qtest_add_data_func("/bcm2712-sdhci/sdsc/past-end", &sdsc, test_past_end);
     qtest_add_data_func("/bcm2712-sdhci/sdhc/block-count", &sdhc,
                         test_block_count);
+    qtest_add_data_func("/bcm2712-sdhci/sdhc/erase", &sdhc, test_erase);
+    qtest_add_data_func("/bcm2712-sdhci/sdsc/erase", &sdsc, test_erase);
     return g_test_run();
 }

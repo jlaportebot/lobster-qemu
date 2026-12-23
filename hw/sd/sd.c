@@ -1015,6 +1015,17 @@ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
     sd_blk_write_buf(sd, addr, len, sd->data);
 }
 
+/* Zero a range without moving data: a guest trims gigabytes in one command */
+static void sd_blk_write_zeroes(SDState *sd, uint64_t addr, uint64_t len)
+{
+    trace_sdcard_write_block(addr, len);
+    addr += sd_bootpart_offset(sd);
+    if (!sd->blk ||
+        blk_pwrite_zeroes(sd->blk, addr, len, BDRV_REQ_MAY_UNMAP) < 0) {
+        fprintf(stderr, "sd_blk_write_zeroes: write error on host side\n");
+    }
+}
+
 static void sd_erase(SDState *sd)
 {
     uint64_t erase_start = sd->erase_start;
@@ -1051,19 +1062,25 @@ static void sd_erase(SDState *sd)
     sd->erase_end = INVALID_ADDRESS;
     sd->csd[14] |= 0x40;
 
-    memset(sd->data, 0xff, erase_len);
+    /* Erased data reads as 0: SCR.DATA_STAT_AFTER_ERASE, ERASED_MEM_CONT */
+    if (!sdsc) {
+        if (erase_start <= erase_end) {
+            sd_blk_write_zeroes(sd, erase_start,
+                                MIN(erase_end + erase_len, sd->size)
+                                - erase_start);
+        }
+        return;
+    }
     for (erase_addr = erase_start; erase_addr <= erase_end;
          erase_addr += erase_len) {
-        if (sdsc) {
-            /* Only SDSC cards support write protect groups */
-            wpnum = sd_addr_to_wpnum(erase_addr);
-            assert(wpnum < sd->wp_group_bits);
-            if (test_bit(wpnum, sd->wp_group_bmap)) {
-                sd->card_status |= WP_ERASE_SKIP;
-                continue;
-            }
+        /* Only SDSC cards support write protect groups */
+        wpnum = sd_addr_to_wpnum(erase_addr);
+        assert(wpnum < sd->wp_group_bits);
+        if (test_bit(wpnum, sd->wp_group_bmap)) {
+            sd->card_status |= WP_ERASE_SKIP;
+            continue;
         }
-        sd_blk_write(sd, erase_addr, erase_len);
+        sd_blk_write_zeroes(sd, erase_addr, erase_len);
     }
 }
 
