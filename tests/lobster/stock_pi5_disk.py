@@ -50,9 +50,14 @@ CARD_CACHE = "cache=unsafe,detect-zeroes=unmap,discard=unmap"
 CONSOLE_ARGS = ("console=ttyAMA10,115200 "
                 "systemd.journald.forward_to_console=1")
 BOOTED_RE = rb"Startup finished in [^\n]*\(userspace\)"
-FAILURE_RE = re.compile(rb"Internal error|Oops|Kernel panic|BUG: |soft lockup"
-                        rb"|hung task|Unable to handle kernel|Gave up waiting"
-                        rb"|rcu.*(stall|detected)|You are in emergency mode")
+# The kernel's own wording of each report, so that no other line can match
+FAILURE_RE = re.compile(
+    rb"Internal error: |Oops|Kernel panic - |BUG: |Unable to handle kernel "
+    rb"|INFO: task .+ blocked for more than |Gave up waiting for "
+    rb"|rcu: INFO: rcu_\w+ (self-)?detected (expedited )?stalls? "
+    rb"|You are in emergency mode")
+# A report is printed line by line: read on before giving up on the guest
+FAILURE_DRAIN_SECONDS = 30
 LOGIN_RE = rb"\S+ login: "
 # "$ " of the shell prompt, possibly with a colour reset between the two
 PROMPT_RE = rb"\$(?:\x1b\[[0-9;]*m)* "
@@ -98,6 +103,11 @@ class Guest:
         self.log.flush()
         return bool(chunk)
 
+    def drain(self, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and self._read(1.0):
+            pass
+
     def expect(self, pattern, seconds):
         """Wait for pattern; return its match, or None if QEMU exited."""
         deadline = time.monotonic() + seconds
@@ -108,6 +118,7 @@ class Guest:
                 self.cursor = match.end()
                 return match
             if FAILURE_RE.search(self.data):
+                self.drain(FAILURE_DRAIN_SECONDS)
                 raise BootError(f"kernel failure, see {self.log_path}")
             if time.monotonic() > deadline:
                 raise BootError(f"no {pattern!r} after {seconds} s, "
@@ -244,7 +255,7 @@ def read_boot_files(base, overlay, work):
     os.remove(raw)
 
 
-def kernel_cmdline(work):
+def kernel_cmdline(work, guest_timeout):
     """The firmware's command line: the tree's bootargs, then cmdline.txt."""
     dtb = os.path.join(work, "bcm2712-rpi-5-b.dtb")
     tree_args = run("fdtget", "-t", "s", dtb, "/chosen",
@@ -253,8 +264,12 @@ def kernel_cmdline(work):
         args = text.read().strip()
     # /aliases serial0 is the debug UART, which Linux calls ttyAMA10
     args = args.replace("serial0", "ttyAMA10")
+    extra = ""
+    if guest_timeout:
+        extra = (f" systemd.default_device_timeout_sec={guest_timeout}"
+                 f" systemd.default_timeout_start_sec={guest_timeout}")
     return (f"{tree_args} {args} earlycon=pl011,0x107d001000,115200n8 "
-            f"{CONSOLE_ARGS}")
+            f"{CONSOLE_ARGS}{extra}")
 
 
 def kvm_wrapper():
@@ -312,7 +327,7 @@ def start_to_login(options, base, overlay, number=1):
         read_boot_files(base, overlay, options.work)
         # A changed cmdline.txt only takes effect if the firmware runs again
         first = wants_resize(options.work)
-        cmdline = kernel_cmdline(options.work)
+        cmdline = kernel_cmdline(options.work, options.guest_timeout)
         log = os.path.join(options.work, f"serial-{start}.log")
         began = time.monotonic()
         guest = Guest(qemu_argv(options, overlay, cmdline, first), log)
@@ -434,6 +449,12 @@ def parse_args():
         source, "build", "qemu-system-aarch64"))
     parser.add_argument("--timeout", type=int, default=900,
                         help="seconds allowed for each boot or command")
+    # Emulating every instruction, a first boot on a busy host can outlast
+    # systemd's 90 s for a device and end in emergency mode: udevd is not up
+    # while rpi-resize's daemon-reload runs
+    parser.add_argument("--guest-timeout", type=int,
+                        help="raise systemd's device and start timeouts to "
+                        "this many seconds (default: the image's own)")
     return parser.parse_args()
 
 
