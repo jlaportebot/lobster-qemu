@@ -620,6 +620,25 @@ static uint32_t sdhci_bulk_blocks(SDHCIState *s, uint32_t bytes)
     return blocks;
 }
 
+/*
+ * The bus refused a DMA access.  The transfer is over: nothing more moves, and
+ * the block count and DMA address keep showing what was moved before.
+ */
+static void sdhci_dma_error(SDHCIState *s)
+{
+    timer_del(s->transfer_timer);
+    s->data_count = 0;
+    s->prnsts &= ~(SDHC_DOING_READ | SDHC_DOING_WRITE |
+                   SDHC_DAT_LINE_ACTIVE | SDHC_DATA_INHIBIT |
+                   SDHC_SPACE_AVAILABLE | SDHC_DATA_AVAILABLE);
+    if (s->errintstsen & SDHC_EISEN_ADMAERR) {
+        trace_sdhci_error("Set ADMA error flag");
+        s->errintsts |= SDHC_EIS_ADMAERR;
+        s->norintsts |= SDHC_NIS_ERR;
+    }
+    sdhci_update_irq(s);
+}
+
 /* Move @blocks between the card and guest memory at @addr, per TRNMOD */
 static MemTxResult sdhci_bulk_move(SDHCIState *s, hwaddr addr,
                                    uint32_t blocks, MemTxAttrs attrs)
@@ -673,8 +692,11 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
                                                 boundary_count : UINT32_MAX);
 
             if (blocks) {
-                sdhci_bulk_move(s, s->sdmasysad, blocks,
-                                MEMTXATTRS_UNSPECIFIED);
+                if (sdhci_bulk_move(s, s->sdmasysad, blocks,
+                                    MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                    sdhci_dma_error(s);
+                    return;
+                }
                 s->sdmasysad += blocks * block_size;
                 boundary_count -= blocks * block_size;
                 if (page_aligned && boundary_count == 0) {
@@ -692,15 +714,19 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
              } else {
                 s->data_count = block_size;
                 boundary_count -= block_size - begin;
-                if (s->trnmod & SDHC_TRNS_BLK_CNT_EN) {
-                    s->blkcnt--;
-                }
             }
-            dma_memory_write(s->dma_as, s->sdmasysad, &s->fifo_buffer[begin],
-                             s->data_count - begin, MEMTXATTRS_UNSPECIFIED);
+            if (dma_memory_write(s->dma_as, s->sdmasysad,
+                                 &s->fifo_buffer[begin], s->data_count - begin,
+                                 MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                sdhci_dma_error(s);
+                return;
+            }
             s->sdmasysad += s->data_count - begin;
             if (s->data_count == block_size) {
                 s->data_count = 0;
+                if (s->trnmod & SDHC_TRNS_BLK_CNT_EN) {
+                    s->blkcnt--;
+                }
             }
             if (page_aligned && boundary_count == 0) {
                 break;
@@ -713,8 +739,11 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
                                                 boundary_count : UINT32_MAX);
 
             if (blocks) {
-                sdhci_bulk_move(s, s->sdmasysad, blocks,
-                                MEMTXATTRS_UNSPECIFIED);
+                if (sdhci_bulk_move(s, s->sdmasysad, blocks,
+                                    MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                    sdhci_dma_error(s);
+                    return;
+                }
                 s->sdmasysad += blocks * block_size;
                 boundary_count -= blocks * block_size;
                 if (page_aligned && boundary_count == 0) {
@@ -730,8 +759,12 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
                 s->data_count = block_size;
                 boundary_count -= block_size - begin;
             }
-            dma_memory_read(s->dma_as, s->sdmasysad, &s->fifo_buffer[begin],
-                            s->data_count - begin, MEMTXATTRS_UNSPECIFIED);
+            if (dma_memory_read(s->dma_as, s->sdmasysad,
+                                &s->fifo_buffer[begin], s->data_count - begin,
+                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                sdhci_dma_error(s);
+                return;
+            }
             s->sdmasysad += s->data_count - begin;
             if (s->data_count == block_size) {
                 sdbus_write_data(&s->sdbus, s->fifo_buffer, block_size);
@@ -761,15 +794,22 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
 static void sdhci_sdma_transfer_single_block(SDHCIState *s)
 {
     uint32_t datacnt = s->blksize & BLOCK_SIZE_MASK;
+    MemTxResult res;
 
     if (s->trnmod & SDHC_TRNS_READ) {
         sdbus_read_data(&s->sdbus, s->fifo_buffer, datacnt);
-        dma_memory_write(s->dma_as, s->sdmasysad, s->fifo_buffer, datacnt,
-                         MEMTXATTRS_UNSPECIFIED);
+        res = dma_memory_write(s->dma_as, s->sdmasysad, s->fifo_buffer,
+                               datacnt, MEMTXATTRS_UNSPECIFIED);
     } else {
-        dma_memory_read(s->dma_as, s->sdmasysad, s->fifo_buffer, datacnt,
-                        MEMTXATTRS_UNSPECIFIED);
-        sdbus_write_data(&s->sdbus, s->fifo_buffer, datacnt);
+        res = dma_memory_read(s->dma_as, s->sdmasysad, s->fifo_buffer,
+                              datacnt, MEMTXATTRS_UNSPECIFIED);
+        if (res == MEMTX_OK) {
+            sdbus_write_data(&s->sdbus, s->fifo_buffer, datacnt);
+        }
+    }
+    if (res != MEMTX_OK) {
+        sdhci_dma_error(s);
+        return;
     }
     s->blkcnt--;
 
@@ -978,16 +1018,12 @@ static void sdhci_do_adma(SDHCIState *s)
                 }
             }
             if (res != MEMTX_OK) {
-                s->data_count = 0;
-                if (s->errintstsen & SDHC_EISEN_ADMAERR) {
-                    trace_sdhci_error("Set ADMA error flag");
-                    s->errintsts |= SDHC_EIS_ADMAERR;
-                    s->norintsts |= SDHC_NIS_ERR;
-                }
-                sdhci_update_irq(s);
-            } else {
-                s->admasysaddr += dscr.incr;
+                s->admaerr &= ~SDHC_ADMAERR_STATE_MASK;
+                s->admaerr |= SDHC_ADMAERR_STATE_ST_TFR;
+                sdhci_dma_error(s);
+                return;
             }
+            s->admasysaddr += dscr.incr;
             break;
         case SDHC_ADMA_ATTR_ACT_LINK:   /* link to next descriptor table */
             s->admasysaddr = dscr.addr;

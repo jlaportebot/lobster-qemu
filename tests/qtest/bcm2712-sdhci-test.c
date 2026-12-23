@@ -340,6 +340,96 @@ static void test_sdma(const void *opaque)
     card_stop(&card);
 }
 
+
+/* A register block that refuses these accesses: DMA to it fails */
+#define BAD_SDMA_ADDR   0x7d508502
+#define R_BLKCNT        (R_BLKSIZE + 2)
+#define R_PRNSTS        0x24
+#define PRNSTS_BUSY     0x306 /* data inhibit, DAT active, reading, writing */
+#define INT_ERR         0x8000
+#define ERR_ADMA        0x0200
+
+/* The transfer is over, the error is flagged and nothing more happens */
+static void assert_dma_error(Card *card, uint32_t blocks_left)
+{
+    g_assert_cmphex(qtest_readw(card->qts, SDHCI_BASE + R_NORINTSTS) &
+                    (INT_ERR | INT_TRSCMP), ==, INT_ERR);
+    g_assert_cmphex(qtest_readw(card->qts, SDHCI_BASE + R_ERRINTSTS), ==,
+                    ERR_ADMA);
+    g_assert_cmphex(qtest_readl(card->qts, SDHCI_BASE + R_PRNSTS) &
+                    PRNSTS_BUSY, ==, 0);
+    g_assert_cmpuint(qtest_readw(card->qts, SDHCI_BASE + R_BLKCNT), ==,
+                     blocks_left);
+    qtest_clock_step(card->qts, STEP_NS);
+    g_assert_cmphex(qtest_readw(card->qts, SDHCI_BASE + R_NORINTSTS) &
+                    INT_TRSCMP, ==, 0);
+}
+
+static void test_sdma_error(void)
+{
+    g_autofree uint8_t *zero = g_malloc0(8 * BLOCK);
+    Card card;
+
+    card_start(&card, SDHC_BYTES);
+    for (int read = 0; read <= 1; read++) {
+        for (int blocks = 1; blocks <= 8; blocks += 7) {
+            qtest_writel(card.qts, SDHCI_BASE + R_SDMA, BAD_SDMA_ADDR);
+            transfer_start(&card, 9, blocks, read, HOSTCTL_SDMA,
+                           BLOCK | SDMA_BOUNDARY_512K);
+            assert_dma_error(&card, blocks);
+            g_assert_cmphex(qtest_readl(card.qts, SDHCI_BASE + R_SDMA), ==,
+                            BAD_SDMA_ADDR);
+            command(&card, 12, 0, RSP_48_BUSY);
+        }
+    }
+    assert_file(&card, 9 * BLOCK, zero, 8 * BLOCK);
+    card_stop(&card);
+}
+
+/* The second of three descriptors points outside RAM */
+static void test_adma_error(const void *opaque)
+{
+    static const uint32_t sizes[] = { 4 * BLOCK, 4 * BLOCK, 4 * BLOCK };
+    const bool read = (uintptr_t)opaque;
+    g_autofree uint8_t *data = pattern(12 * BLOCK, 9);
+    g_autofree uint8_t *got = g_malloc(12 * BLOCK);
+    g_autofree uint8_t *zero = g_malloc0(12 * BLOCK);
+    uint64_t bad = cpu_to_le64(SDHCI_BASE);
+    Card card;
+
+    card_start(&card, SDHC_BYTES);
+    set_descriptors(&card, sizes, 3);
+    qtest_memwrite(card.qts, DESC_ADDR + ADMA_DESC_BYTES + 4, &bad, 8);
+    if (!read) {
+        copy_segments(&card, sizes, 3, data, true);
+    }
+    qtest_writel(card.qts, SDHCI_BASE + R_ADMA, DESC_ADDR);
+    qtest_writel(card.qts, SDHCI_BASE + R_ADMA + 4, 0);
+    transfer_start(&card, 9, 12, read, HOSTCTL_ADMA2_64, BLOCK);
+    assert_dma_error(&card, 8);
+    g_assert_cmphex(qtest_readl(card.qts, SDHCI_BASE + R_ADMA), ==,
+                    DESC_ADDR + ADMA_DESC_BYTES);
+    if (read) {
+        /* the third segment was never filled */
+        copy_segments(&card, sizes, 1, got, false);
+        qtest_memread(card.qts, BUF_ADDR + 2 * (4 * BLOCK + SEGMENT_GAP),
+                      got + 4 * BLOCK, 4 * BLOCK);
+        g_assert(memcmp(got + 4 * BLOCK, zero, 4 * BLOCK) == 0);
+    } else {
+        assert_file(&card, 9 * BLOCK, data, 4 * BLOCK);
+        assert_file(&card, 13 * BLOCK, zero, 8 * BLOCK);
+    }
+    card_stop(&card);
+}
+
+static void add_dma_error_tests(void)
+{
+    qtest_add_func("/bcm2712-sdhci/dma-error/sdma", test_sdma_error);
+    qtest_add_data_func("/bcm2712-sdhci/dma-error/adma-write",
+                        (void *)0, test_adma_error);
+    qtest_add_data_func("/bcm2712-sdhci/dma-error/adma-read",
+                        (void *)1, test_adma_error);
+}
 static void stop_past_end(Card *card)
 {
     g_assert(card_status(card) & CARD_ADDRESS_ERROR);
@@ -433,5 +523,6 @@ int main(int argc, char **argv)
                         test_block_count);
     qtest_add_data_func("/bcm2712-sdhci/sdhc/erase", &sdhc, test_erase);
     qtest_add_data_func("/bcm2712-sdhci/sdsc/erase", &sdsc, test_erase);
+    add_dma_error_tests();
     return g_test_run();
 }
