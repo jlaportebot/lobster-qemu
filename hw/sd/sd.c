@@ -140,6 +140,8 @@ struct SDState {
     uint8_t spec_version;
     uint64_t boot_part_size;
     BlockBackend *blk;
+    bool io_error; /* until the controller asks; not migrated */
+    Notifier remove_bs;
     uint8_t boot_config;
 
     const SDProto *proto;
@@ -820,6 +822,9 @@ static void sd_reset(DeviceState *dev)
     uint64_t sect;
 
     trace_sdcard_reset();
+    /* A request still in flight belongs to the card as it was */
+    sdbus_quiesce(SD_BUS(qdev_get_parent_bus(dev)));
+    sd->io_error = false;
     if (sd->blk) {
         blk_get_geometry(sd->blk, &sect);
     } else {
@@ -857,6 +862,19 @@ static void sd_reset(DeviceState *dev)
     sd->dat_lines = 0xf;
     sd->cmd_line = true;
     sd->multi_blk_cnt = 0;
+}
+
+static BlockBackend *sd_get_blk(SDState *sd)
+{
+    return sd->blk;
+}
+
+static bool sd_take_io_error(SDState *sd)
+{
+    bool failed = sd->io_error;
+
+    sd->io_error = false;
+    return failed;
 }
 
 static bool sd_get_inserted(SDState *sd)
@@ -992,6 +1010,7 @@ static void sd_blk_read_buf(SDState *sd, uint64_t addr, uint32_t len,
     addr += sd_bootpart_offset(sd);
     if (!sd->blk || blk_pread(sd->blk, addr, len, buf, 0) < 0) {
         fprintf(stderr, "sd_blk_read: read error on host side\n");
+        sd->io_error = true;
     }
 }
 
@@ -1007,6 +1026,7 @@ static void sd_blk_write_buf(SDState *sd, uint64_t addr, uint32_t len,
     addr += sd_bootpart_offset(sd);
     if (!sd->blk || blk_pwrite(sd->blk, addr, len, buf, 0) < 0) {
         fprintf(stderr, "sd_blk_write: write error on host side\n");
+        sd->io_error = true;
     }
 }
 
@@ -1023,6 +1043,7 @@ static void sd_blk_write_zeroes(SDState *sd, uint64_t addr, uint64_t len)
     if (!sd->blk ||
         blk_pwrite_zeroes(sd->blk, addr, len, BDRV_REQ_MAY_UNMAP) < 0) {
         fprintf(stderr, "sd_blk_write_zeroes: write error on host side\n");
+        sd->io_error = true;
     }
 }
 
@@ -2853,6 +2874,24 @@ static void sd_instance_finalize(Object *obj)
     timer_free(sd->ocr_power_timer);
 }
 
+/* The medium is about to go: no request may be issued past this point */
+static void sd_remove_bs(Notifier *notifier, void *data)
+{
+    SDState *sd = container_of(notifier, SDState, remove_bs);
+
+    sdbus_quiesce(SD_BUS(qdev_get_parent_bus(DEVICE(sd))));
+}
+
+static void sd_unrealize(DeviceState *dev)
+{
+    SDState *sd = SDMMC_COMMON(dev);
+
+    if (sd->blk) {
+        sdbus_quiesce(SD_BUS(qdev_get_parent_bus(dev)));
+        notifier_remove(&sd->remove_bs);
+    }
+}
+
 static void sd_realize(DeviceState *dev, Error **errp)
 {
     SDState *sd = SDMMC_COMMON(dev);
@@ -2903,6 +2942,8 @@ static void sd_realize(DeviceState *dev, Error **errp)
             return;
         }
         blk_set_dev_ops(sd->blk, &sd_block_ops, sd);
+        sd->remove_bs.notify = sd_remove_bs;
+        blk_add_remove_bs_notifier(sd->blk, &sd->remove_bs);
     }
 }
 
@@ -2935,6 +2976,7 @@ static void sdmmc_common_class_init(ObjectClass *klass, void *data)
     SDCardClass *sc = SDMMC_COMMON_CLASS(klass);
 
     device_class_set_props(dc, sdmmc_common_properties);
+    dc->unrealize = sd_unrealize;
     dc->vmsd = &sd_vmstate;
     device_class_set_legacy_reset(dc, sd_reset);
     dc->bus_type = TYPE_SD_BUS;
@@ -2952,6 +2994,8 @@ static void sdmmc_common_class_init(ObjectClass *klass, void *data)
     sc->data_ready = sd_data_ready;
     sc->get_inserted = sd_get_inserted;
     sc->get_readonly = sd_get_readonly;
+    sc->get_blk = sd_get_blk;
+    sc->take_io_error = sd_take_io_error;
 }
 
 static void sd_class_init(ObjectClass *klass, void *data)

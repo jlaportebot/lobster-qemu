@@ -129,6 +129,10 @@ struct SDCardClass {
     bool (*get_cmd_line)(SDState *sd);
     bool (*get_inserted)(SDState *sd);
     bool (*get_readonly)(SDState *sd);
+    /* The backend, so that a controller can drain its requests */
+    BlockBackend *(*get_blk)(SDState *sd);
+    /* True once after the backend failed a request */
+    bool (*take_io_error)(SDState *sd);
     void (*set_cid)(SDState *sd);
     void (*set_csd)(SDState *sd, uint64_t size);
 
@@ -153,6 +157,11 @@ struct SDBusClass {
      */
     void (*set_inserted)(DeviceState *dev, bool inserted);
     void (*set_readonly)(DeviceState *dev, bool readonly);
+    /*
+     * The card is about to be reset or removed: a controller that moves data
+     * asynchronously finishes or drops what is in flight.  Optional.
+     */
+    void (*quiesce)(DeviceState *dev);
 };
 
 /* Functions to be used by qdevified callers (working via
@@ -161,6 +170,9 @@ struct SDBusClass {
 void sdbus_set_voltage(SDBus *sdbus, uint16_t millivolts);
 uint8_t sdbus_get_dat_lines(SDBus *sdbus);
 bool sdbus_get_cmd_line(SDBus *sdbus);
+BlockBackend *sdbus_get_blk(SDBus *sdbus);
+bool sdbus_take_io_error(SDBus *sdbus);
+void sdbus_quiesce(SDBus *sdbus);
 int sdbus_do_command(SDBus *sd, SDRequest *req, uint8_t *response);
 /**
  * Write a byte to a SD bus.

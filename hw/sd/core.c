@@ -224,6 +224,32 @@ bool sdbus_get_readonly(SDBus *sdbus)
     return false;
 }
 
+BlockBackend *sdbus_get_blk(SDBus *sdbus)
+{
+    SDState *card = get_card(sdbus);
+    SDCardClass *sc = card ? SDMMC_COMMON_GET_CLASS(card) : NULL;
+
+    return sc && sc->get_blk ? sc->get_blk(card) : NULL;
+}
+
+bool sdbus_take_io_error(SDBus *sdbus)
+{
+    SDState *card = get_card(sdbus);
+    SDCardClass *sc = card ? SDMMC_COMMON_GET_CLASS(card) : NULL;
+
+    return sc && sc->take_io_error && sc->take_io_error(card);
+}
+
+void sdbus_quiesce(SDBus *sdbus)
+{
+    SDBusClass *sbc = SD_BUS_GET_CLASS(sdbus);
+    BusState *qbus = BUS(sdbus);
+
+    if (sbc->quiesce && qbus->parent) {
+        sbc->quiesce(qbus->parent);
+    }
+}
+
 void sdbus_set_inserted(SDBus *sdbus, bool inserted)
 {
     SDBusClass *sbc = SD_BUS_GET_CLASS(sdbus);
