@@ -55,7 +55,7 @@ FAILURE_RE = re.compile(
     rb"Internal error: |Oops|Kernel panic - |BUG: |Unable to handle kernel "
     rb"|INFO: task .+ blocked for more than |Gave up waiting for "
     rb"|rcu: INFO: rcu_\w+ (self-)?detected (expedited )?stalls? "
-    rb"|You are in emergency mode")
+    rb"|You are in emergency mode|systemd\[1\]: Freezing execution")
 # A report is printed line by line: read on before giving up on the guest
 FAILURE_DRAIN_SECONDS = 30
 LOGIN_RE = rb"\S+ login: "
