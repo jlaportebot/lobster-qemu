@@ -13,7 +13,9 @@ Checks: A the root filesystem mounts from the image's own cmdline.txt PARTUUID
 (and later from the rewritten one), B a login prompt appears on the serial
 console (again after the first boot's "reboot", and after one inside QEMU),
 once the journal, forwarded to that console, says the boot has finished,
-C the account logs in, the card is mmcblk0, and "poweroff" ends QEMU.
+C the account logs in, the card is mmcblk0, and "poweroff" ends QEMU.  At the
+end every serial log and every dmesg must be free of errors that
+stock_pi5_log.py does not explain.
 
 SPDX-License-Identifier: GPL-2.0-or-later
 """
@@ -30,6 +32,8 @@ import signal
 import subprocess
 import sys
 import time
+
+from stock_pi5_log import bad_lines, unknown_dmesg
 
 USER = "pitest"
 SECTOR = 512
@@ -69,7 +73,7 @@ GENERATOR_TIMES = ("systemctl show -p GeneratorsStartTimestampMonotonic"
 COMMANDS = ("systemctl is-system-running --wait", "systemd-analyze",
             "systemd-analyze blame | head -n 15", GENERATOR_TIMES,
             "uname -a", "lscpu", "free -h", "lsblk", "cat /proc/cmdline",
-            "systemctl --failed", "sudo dmesg --level=err,warn")
+            "systemctl --failed")
 
 
 class BootError(Exception):
@@ -329,6 +333,7 @@ def start_to_login(options, base, overlay, number=1):
         first = wants_resize(options.work)
         cmdline = kernel_cmdline(options.work, options.guest_timeout)
         log = os.path.join(options.work, f"serial-{start}.log")
+        options.logs.append(log)
         began = time.monotonic()
         guest = Guest(qemu_argv(options, overlay, cmdline, first), log)
         guest.reboot_exits, guest.number = first, start
@@ -393,6 +398,21 @@ def check_root(guest, cmdline, options, results, partuuid=None):
           matches and "/dev/mmcblk0p2 ext4" in mounted)
 
 
+def check_clean(results, name, lines):
+    for line in lines[:20]:
+        print(f"  unexpected: {line}")
+    check(results, name, not lines)
+
+
+def check_dmesg(guest, options, results):
+    status, output = command(guest, "sudo dmesg --level=err,warn",
+                             options.timeout)
+    print(f"--- $ sudo dmesg --level=err,warn (status {status})\n{output}",
+          flush=True)
+    check_clean(results, "C dmesg has no unexplained error or warning",
+                unknown_dmesg(output) if status == 0 else ["dmesg failed"])
+
+
 def check_system(guest, options, results):
     outputs = {}
     for line in COMMANDS:
@@ -405,6 +425,7 @@ def check_system(guest, options, results):
         re.search(r"^CPU\(s\):\s+4$", outputs["lscpu"], re.M)))
     check(results, "C no failed units",
           "0 loaded units listed" in outputs["systemctl --failed"])
+    check_dmesg(guest, options, results)
 
 
 def restart_through_firmware(guest, options, base, overlay):
@@ -431,6 +452,7 @@ def reboot_and_poweroff(guest, password, options, results):
           f"{time.monotonic() - began:.0f} s")
     check(results, "B reboot in the guest reaches a login prompt", True)
     log_in(guest, password, options.timeout)
+    check_dmesg(guest, options, results)
     guest.send("sudo poweroff")
     check(results, "C poweroff ends QEMU cleanly",
           guest.wait_exit(options.timeout) == 0)
@@ -471,6 +493,7 @@ def main():
     os.makedirs(options.work, exist_ok=True)
     password = secrets.token_hex(8)
     began = time.monotonic()
+    options.logs = []
     cache = options.cache or os.path.dirname(os.path.abspath(options.work))
     base = base_image(options.image, cache)
     overlay = prepare_card(base, options.work, password)
@@ -496,6 +519,10 @@ def main():
     finally:
         if guest:
             guest.close()
+    # After the last guest is gone, so that the logs are complete
+    for log in options.logs:
+        check_clean(results, f"no unexplained error in {os.path.basename(log)}",
+                    bad_lines(log))
     return 0 if results and all(results) else 1
 
 
