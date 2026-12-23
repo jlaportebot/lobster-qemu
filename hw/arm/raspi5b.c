@@ -15,6 +15,8 @@
 #include "hw/arm/raspi_platform.h"
 #include "hw/registerfields.h"
 #include "qemu/error-report.h"
+#include "qemu/config-file.h"
+#include "qemu/option.h"
 #include "system/device_tree.h"
 #include "hw/boards.h"
 #include "hw/loader.h"
@@ -530,6 +532,26 @@ static void raspi5_power_off_cpus(BCM283XBaseState *soc)
     }
 }
 
+static int raspi5_is_loader(void *opaque, QemuOpts *opts, Error **errp)
+{
+    return g_strcmp0(qemu_opt_get(opts, "driver"), "loader") == 0;
+}
+
+/*
+ * "auto" goes by the -kernel image.  Without one, someone who starts their own
+ * code would otherwise miss the lobster devices without a hint why.
+ */
+static void raspi5_note_no_kernel(MachineState *machine)
+{
+    if (!machine->kernel_filename &&
+        (machine->firmware ||
+         qemu_opts_foreach(qemu_find_opts("device"), raspi5_is_loader,
+                           NULL, NULL))) {
+        info_report("raspi5b: no -kernel, so lobster-compat=auto leaves the "
+                    "Lobster devices out; lobster-compat=on adds them");
+    }
+}
+
 /*
  * Resolve lobster-compat.  The SoC property is normally left to the machine; a
  * -global for it is honoured, and a contradiction with the machine property is
@@ -551,6 +573,9 @@ static bool raspi5_resolve_lobster_compat(Raspi5bMachineState *s,
         error_setg(errp, "raspi5b: machine property lobster-compat and "
                    "global bcm2712.lobster-compat disagree");
         return false;
+    }
+    if (choice == ON_OFF_AUTO_AUTO) {
+        raspi5_note_no_kernel(machine);
     }
     s->lobster_compat = choice == ON_OFF_AUTO_AUTO ? bare_metal
                                                    : choice == ON_OFF_AUTO_ON;
