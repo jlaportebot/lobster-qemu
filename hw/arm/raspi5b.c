@@ -242,6 +242,19 @@ static void raspi5_set_dma_coherent(void *fdt)
     }
 }
 
+/*
+ * The firmware tells the guest which board it runs on.  Raspberry Pi OS reads
+ * it from here, and rpi-eeprom-update fails without it.
+ */
+static void raspi5_set_board_revision(const struct arm_boot_info *info,
+                                      void *fdt)
+{
+    if (fdt_path_offset(fdt, "/system") < 0) {
+        qemu_fdt_add_subnode(fdt, "/system");
+    }
+    qemu_fdt_setprop_cell(fdt, "/system", "linux,revision", info->board_id);
+}
+
 static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
 {
     const RaspiBaseMachineState *base =
@@ -249,12 +262,13 @@ static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
 
     /*
      * A stock kernel gets the official device tree as the firmware hands it
-     * over: only memory, chosen and psci change.
+     * over: only what the firmware itself would fill in changes.
      */
     if (!RASPI5B_MACHINE(base)->lobster_compat) {
         raspi5_set_cpu_reg(fdt);
         raspi5_add_high_memory(info, fdt);
         raspi5_set_dma_coherent(fdt);
+        raspi5_set_board_revision(info, fdt);
         return;
     }
 
