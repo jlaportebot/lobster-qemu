@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Boot an untouched Raspberry Pi OS image from its own SD card on raspi5b.
 
-The image is never written: it is copied (to add userconf.txt, the documented
-way to create the account) and the guest writes to a qcow2 overlay of the copy.
+The image is never written.  It is decompressed once into --cache and reused as
+a read-only base; userconf.txt (the documented way to create the account) and
+everything the guest writes go to a per-run qcow2 overlay.
 This script plays the boot firmware: before every start it reads the kernel,
-device tree, initramfs and cmdline.txt from the card's boot partition.
+device tree, initramfs and cmdline.txt from the card's boot partition.  The
+first boot gives the disk a new identifier and rewrites cmdline.txt, so its
+reboot has to come back to the firmware.
 
-Checks: A the root filesystem mounts from cmdline.txt's PARTUUID, B a login
-prompt appears on the serial console (and again after "reboot" in the guest),
+Checks: A the root filesystem mounts from the image's own cmdline.txt PARTUUID
+(and later from the rewritten one), B a login prompt appears on the serial
+console (again after the first boot's "reboot", and after one inside QEMU),
+once the journal, forwarded to that console, says the boot has finished,
 C the account logs in, the card is mmcblk0, and "poweroff" ends QEMU.
 
 SPDX-License-Identifier: GPL-2.0-or-later
@@ -36,7 +41,15 @@ MAX_STARTS = 3
 KILL_SECONDS = 60
 # Backstop should this script itself be killed: QEMU never runs longer
 QEMU_LIMIT_SECONDS = 7200
-LOGIN_RETRY_SECONDS = 15
+CHUNK = 64 << 10  # one qcow2 cluster
+# The throwaway card: nothing on it has to survive a crash of the host
+CARD_CACHE = "cache=unsafe,detect-zeroes=unmap,discard=unmap"
+# A login prompt shows long before the first boot has made the account.  With
+# the journal forwarded to the console, the guest says itself when it is ready;
+# the last console= makes the serial port /dev/console
+CONSOLE_ARGS = ("console=ttyAMA10,115200 "
+                "systemd.journald.forward_to_console=1")
+BOOTED_RE = rb"Startup finished in [^\n]*\(userspace\)"
 FAILURE_RE = re.compile(rb"Internal error|Oops|Kernel panic|BUG: |soft lockup"
                         rb"|hung task|Unable to handle kernel|Gave up waiting"
                         rb"|rcu.*(stall|detected)")
@@ -131,6 +144,14 @@ def run(*argv, **kwargs):
     return subprocess.run(argv, check=True, capture_output=True, **kwargs)
 
 
+def image_partuuid(image):
+    """PARTUUID of the second partition: the MBR's disk identifier and 02."""
+    with open(image, "rb") as disk:
+        disk.seek(PARTITION_TABLE - 6)
+        identifier = int.from_bytes(disk.read(4), "little")
+    return f"{identifier:08x}-02"
+
+
 def boot_partition(image):
     """Byte offset and length of the first partition of an MBR image."""
     with open(image, "rb") as disk:
@@ -140,14 +161,54 @@ def boot_partition(image):
     return start * SECTOR, sectors * SECTOR
 
 
-def prepare_card(source, work, password):
-    """Copy the image, add the account, and put an overlay on the copy."""
-    base = os.path.join(work, "card-base.img")
-    if source.endswith(".xz"):
-        with lzma.open(source) as packed, open(base, "wb") as out:
+def base_image(source, cache):
+    """The raw image to back the card with, decompressed once if need be."""
+    if not source.endswith(".xz"):
+        return os.path.abspath(source)
+    name = os.path.basename(source).removesuffix(".xz")
+    base = os.path.join(os.path.abspath(cache), name)
+    if not os.path.exists(base):
+        partial = base + ".partial"
+        with lzma.open(source) as packed, open(partial, "wb") as out:
             shutil.copyfileobj(packed, out, 1 << 20)
-    else:
-        run("cp", "--sparse=always", source, base)
+        os.chmod(partial, 0o444)
+        os.rename(partial, base)
+    return base
+
+
+def window(overlay, offset, length):
+    """qemu-img options for a byte range of the card."""
+    return (f"driver=raw,offset={offset},size={length},file.driver=qcow2,"
+            f"file.file.driver=file,file.file.filename={overlay}")
+
+
+def dump_boot_partition(base, overlay, work):
+    """Copy the card's boot partition into a sparse raw file."""
+    offset, length = boot_partition(base)
+    raw = os.path.join(work, "boot-part.raw")
+    run("qemu-img", "convert", "-O", "raw", "--image-opts",
+        window(overlay, offset, length), raw)
+    return raw, offset
+
+
+def write_changes(before, after, overlay, offset):
+    """Write the clusters of after that differ from before to the card."""
+    chunk = after + ".chunk"
+    with open(before, "rb") as old, open(after, "rb") as new:
+        position = 0
+        while data := new.read(CHUNK):
+            if data != old.read(CHUNK):
+                with open(chunk, "wb") as out:
+                    out.write(data)
+                run("qemu-img", "convert", "-n", "-f", "raw",
+                    "--target-image-opts", chunk,
+                    window(overlay, offset + position, len(data)))
+            position += len(data)
+    os.remove(chunk)
+
+
+def add_account(base, overlay, work, password):
+    """Put userconf.txt on the overlay's boot partition."""
     hashed = run("openssl", "passwd", "-6", "-stdin",
                  input=password.encode()).stdout.decode().strip()
     userconf = os.path.join(work, "userconf.txt")
@@ -156,23 +217,29 @@ def prepare_card(source, work, password):
         out.write(password + "\n")
     with open(userconf, "w", encoding="ascii") as out:
         out.write(f"{USER}:{hashed}\n")
-    offset, _ = boot_partition(base)
-    run("mcopy", "-o", "-i", f"{base}@@{offset}", userconf, "::userconf.txt")
+    raw, offset = dump_boot_partition(base, overlay, work)
+    changed = raw + ".new"
+    run("cp", "--sparse=always", raw, changed)
+    run("mcopy", "-o", "-i", changed, userconf, "::userconf.txt")
+    write_changes(raw, changed, overlay, offset)
+    os.remove(raw)
+    os.remove(changed)
+
+
+def prepare_card(base, work, password):
+    """A fresh card: an overlay on the base, with the account file on it."""
     overlay = os.path.join(work, "card.qcow2")
     run("qemu-img", "create", "-q", "-f", "qcow2", "-b", base, "-F", "raw",
         overlay, str(CARD_BYTES))
-    return base, overlay
+    add_account(base, overlay, work, password)
+    return overlay
 
 
 def read_boot_files(base, overlay, work):
     """What the firmware does: fetch the boot files from the card as it is."""
-    offset, length = boot_partition(base)
-    raw = os.path.join(work, "boot-part.raw")
-    mib = 1 << 20
-    run("qemu-img", "dd", "-f", "qcow2", "-O", "raw", f"if={overlay}",
-        f"of={raw}", "bs=1M", f"count={(offset + length) // mib}")
+    raw, _ = dump_boot_partition(base, overlay, work)
     for name in BOOT_FILES:
-        run("mcopy", "-n", "-o", "-i", f"{raw}@@{offset}", f"::{name}",
+        run("mcopy", "-n", "-o", "-i", raw, f"::{name}",
             os.path.join(work, name))
     os.remove(raw)
 
@@ -186,7 +253,8 @@ def kernel_cmdline(work):
         args = text.read().strip()
     # /aliases serial0 is the debug UART, which Linux calls ttyAMA10
     args = args.replace("serial0", "ttyAMA10")
-    return f"{tree_args} {args} earlycon=pl011,0x107d001000,115200n8"
+    return (f"{tree_args} {args} earlycon=pl011,0x107d001000,115200n8 "
+            f"{CONSOLE_ARGS}")
 
 
 def kvm_wrapper():
@@ -217,7 +285,8 @@ def qemu_argv(options, overlay, cmdline, reboot_exits):
                        ("-dtb", "bcm2712-rpi-5-b.dtb"),
                        ("-initrd", "initramfs_2712")):
         argv += [flag, os.path.join(options.work, name)]
-    argv += ["-append", cmdline, "-drive", f"if=sd,format=qcow2,file={overlay}",
+    drive = f"if=sd,format=qcow2,file={overlay},{CARD_CACHE}"
+    argv += ["-append", cmdline, "-drive", drive,
              "-display", "none", "-monitor", "none", "-serial", "stdio"]
     return argv + (["-no-reboot"] if reboot_exits else [])
 
@@ -227,9 +296,19 @@ def wants_resize(work):
         return "resize" in text.read().split()
 
 
-def start_to_login(options, base, overlay):
+def wait_for_login(guest, seconds):
+    """Wait until the boot has finished; return False if QEMU exited."""
+    if guest.expect(BOOTED_RE, seconds) is None:
+        return False
+    # Ask for a fresh prompt: the earlier ones predate the end of the boot
+    guest.send("")
+    guest.need(LOGIN_RE, seconds)
+    return True
+
+
+def start_to_login(options, base, overlay, number=1):
     """Start until a login prompt, restarting when the guest asks to."""
-    for start in range(1, MAX_STARTS + 1):
+    for start in range(number, number + MAX_STARTS):
         read_boot_files(base, overlay, options.work)
         # A changed cmdline.txt only takes effect if the firmware runs again
         first = wants_resize(options.work)
@@ -237,13 +316,14 @@ def start_to_login(options, base, overlay):
         log = os.path.join(options.work, f"serial-{start}.log")
         began = time.monotonic()
         guest = Guest(qemu_argv(options, overlay, cmdline, first), log)
+        guest.reboot_exits, guest.number = first, start
         try:
-            prompt = guest.expect(LOGIN_RE, options.timeout)
+            booted = wait_for_login(guest, options.timeout)
         except BaseException:
             guest.close()  # main() never sees this guest
             raise
-        if prompt is not None:
-            print(f"start {start}: login prompt after "
+        if booted:
+            print(f"start {start}: booted, login prompt after "
                   f"{time.monotonic() - began:.0f} s, log {log}", flush=True)
             return guest, cmdline
         code = guest.proc.returncode
@@ -255,38 +335,15 @@ def start_to_login(options, base, overlay):
     raise BootError(f"no login prompt in {MAX_STARTS} starts")
 
 
-def try_log_in(guest, password, seconds):
-    """Answer the login prompt once; return whether a shell came up."""
+def log_in(guest, password, seconds):
+    """Answer the login prompt and prepare the shell for scripting."""
     guest.send(USER)
-    # The first boot restarts the getty, sometimes after it has read the name:
-    # the console then shows a new login prompt instead of asking for a password
-    asked = guest.need(rb"Password: |" + LOGIN_RE, seconds)
-    if asked.group(0) != b"Password: ":
-        return False
+    guest.need(rb"Password: ", seconds)
     guest.send(password)
     refused = rb"Login incorrect|login: timed out"
     answer = guest.need(refused + rb"|" + PROMPT_RE, seconds)
-    return not re.fullmatch(refused, answer.group(0))
-
-
-def log_in(guest, password, seconds):
-    """Log in, waiting out a first boot that has not made the account yet.
-
-    A getty can be up before the service that applies userconf.txt has run, and
-    a busy first boot can outlast login's own 60 s limit, so both are retried
-    at later prompts until the time allowed has passed.
-    """
-    deadline = time.monotonic() + seconds
-    attempts = 1
-    while not try_log_in(guest, password, seconds):
-        if time.monotonic() > deadline:
-            raise BootError(f"login refused {attempts} times in {seconds} s, "
-                            f"see {guest.log_path}")
-        print(f"login refused (attempt {attempts}), retrying", flush=True)
-        time.sleep(LOGIN_RETRY_SECONDS)
-        guest.send("")
-        guest.need(LOGIN_RE, seconds)
-        attempts += 1
+    if re.fullmatch(refused, answer.group(0)):
+        raise BootError(f"login refused, see {guest.log_path}")
     guest.send("export SYSTEMD_PAGER=cat PAGER=cat; stty cols 200; "
                "bind 'set enable-bracketed-paste off'")
     command(guest, f"echo {password} | sudo -S -p '' true", seconds)
@@ -307,20 +364,26 @@ def check(results, name, passed):
     results.append(passed)
 
 
-def check_system(guest, cmdline, options, results):
+def check_root(guest, cmdline, options, results, partuuid=None):
+    """A: / is the card's second partition, named as cmdline.txt names it."""
+    root = re.search(r"root=PARTUUID=(\S+)", cmdline).group(1)
+    _, mounted = command(guest, "findmnt -no SOURCE,FSTYPE /", options.timeout)
+    if partuuid:  # the image's own: the first boot replaces it on the card
+        matches = root == partuuid
+    else:
+        _, found = command(guest, "lsblk -no PARTUUID /dev/mmcblk0p2",
+                           options.timeout)
+        matches = root in found
+    check(results, f"A root is /dev/mmcblk0p2 from PARTUUID={root}",
+          matches and "/dev/mmcblk0p2 ext4" in mounted)
+
+
+def check_system(guest, options, results):
     outputs = {}
     for line in COMMANDS:
         status, output = command(guest, line, options.timeout)
         outputs[line] = output
         print(f"--- $ {line} (status {status})\n{output}", flush=True)
-    root = re.search(r"root=(\S+)", cmdline).group(1)
-    status, mounted = command(guest, "findmnt -no SOURCE,FSTYPE /",
-                              options.timeout)
-    partuuid = root.removeprefix("PARTUUID=")
-    status, found = command(guest, "lsblk -no PARTUUID /dev/mmcblk0p2",
-                            options.timeout)
-    check(results, f"A root is /dev/mmcblk0p2 from {root}",
-          "/dev/mmcblk0p2 ext4" in mounted and partuuid in found)
     check(results, "C lsblk shows mmcblk0 with p1 and p2",
           all(part in outputs["lsblk"] for part in ("mmcblk0p1", "mmcblk0p2")))
     check(results, "C four processors", bool(
@@ -329,12 +392,28 @@ def check_system(guest, cmdline, options, results):
           "0 loaded units listed" in outputs["systemctl --failed"])
 
 
+def restart_through_firmware(guest, options, base, overlay):
+    """The reboot that ends the first boot: QEMU exits and is started anew."""
+    began = time.monotonic()
+    guest.send("sudo reboot")
+    code = guest.wait_exit(options.timeout)
+    guest.close()
+    if code != 0:
+        raise BootError(f"QEMU exited with {code}, see {guest.log_path}")
+    started = start_to_login(options, base, overlay, guest.number + 1)
+    print(f"first-boot reboot: booted again after "
+          f"{time.monotonic() - began:.0f} s", flush=True)
+    return started
+
+
 def reboot_and_poweroff(guest, password, options, results):
     began = time.monotonic()
     guest.send("sudo reboot")
     guest.need(rb"reboot: Restarting system", options.timeout)
-    guest.need(LOGIN_RE, options.timeout)
-    print(f"reboot: login prompt again after {time.monotonic() - began:.0f} s")
+    if not wait_for_login(guest, options.timeout):
+        raise BootError(f"QEMU exited on reboot, see {guest.log_path}")
+    print(f"reboot inside QEMU: login prompt after "
+          f"{time.monotonic() - began:.0f} s")
     check(results, "B reboot in the guest reaches a login prompt", True)
     log_in(guest, password, options.timeout)
     guest.send("sudo poweroff")
@@ -347,7 +426,9 @@ def parse_args():
         os.path.abspath(__file__))))
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("image", help="official image, .img or .img.xz")
-    parser.add_argument("--work", required=True, help="directory for copies")
+    parser.add_argument("--work", required=True, help="directory for one run")
+    parser.add_argument("--cache", help="directory that keeps the decompressed "
+                        "image between runs (default: parent of --work)")
     parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg")
     parser.add_argument("--qemu", default=os.path.join(
         source, "build", "qemu-system-aarch64"))
@@ -368,14 +449,25 @@ def main():
     os.environ["MTOOLS_SKIP_CHECK"] = "1"
     os.makedirs(options.work, exist_ok=True)
     password = secrets.token_hex(8)
-    base, overlay = prepare_card(options.image, options.work, password)
+    began = time.monotonic()
+    cache = options.cache or os.path.dirname(os.path.abspath(options.work))
+    base = base_image(options.image, cache)
+    overlay = prepare_card(base, options.work, password)
     results = []
     guest = None
     try:
         guest, cmdline = start_to_login(options, base, overlay)
         check(results, "B login prompt on the serial console", True)
         log_in(guest, password, options.timeout)
-        check_system(guest, cmdline, options, results)
+        print(f"working shell {time.monotonic() - began:.0f} s after the start "
+              "of the script", flush=True)
+        check_root(guest, cmdline, options, results, image_partuuid(base))
+        if guest.reboot_exits:
+            guest, cmdline = restart_through_firmware(guest, options, base,
+                                                      overlay)
+            log_in(guest, password, options.timeout)
+        check_root(guest, cmdline, options, results)
+        check_system(guest, options, results)
         reboot_and_poweroff(guest, password, options, results)
     except (BootError, subprocess.TimeoutExpired) as error:
         print(f"FAIL {error}")
