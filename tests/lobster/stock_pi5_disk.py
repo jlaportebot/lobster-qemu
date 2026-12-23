@@ -52,7 +52,7 @@ CONSOLE_ARGS = ("console=ttyAMA10,115200 "
 BOOTED_RE = rb"Startup finished in [^\n]*\(userspace\)"
 FAILURE_RE = re.compile(rb"Internal error|Oops|Kernel panic|BUG: |soft lockup"
                         rb"|hung task|Unable to handle kernel|Gave up waiting"
-                        rb"|rcu.*(stall|detected)")
+                        rb"|rcu.*(stall|detected)|You are in emergency mode")
 LOGIN_RE = rb"\S+ login: "
 # "$ " of the shell prompt, possibly with a colour reset between the two
 PROMPT_RE = rb"\$(?:\x1b\[[0-9;]*m)* "
