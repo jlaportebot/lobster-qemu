@@ -128,6 +128,8 @@ static void bcm2712_sdhci_realize(DeviceState *dev, Error **errp)
     qdev_prop_set_uint8(DEVICE(host), "sd-spec-version",
                         BCM2712_SDHCI_SPEC_VERSION);
     qdev_prop_set_uint64(DEVICE(host), "capareg", bcm2712_sdhci_capareg());
+    /* Its card holds a whole system: never stall the machine on the disk */
+    qdev_prop_set_bit(DEVICE(host), "x-async-dma", true);
     if (!sysbus_realize(host, errp)) {
         return;
     }

@@ -39,6 +39,8 @@
 #include "qemu/log.h"
 #include "trace.h"
 #include "qom/object.h"
+#include "block/aio-wait.h"
+#include "system/block-backend.h"
 
 /* Largest piece of a DMA transfer that moves in one go */
 #define SDHC_BOUNCE_SIZE (64 * KiB)
@@ -290,10 +292,135 @@ static void sdhci_set_readonly(DeviceState *dev, bool level)
     }
 }
 
+/*
+ * Asynchronous transfers (x-async-dma).  The DMA engine and the commands that
+ * do I/O themselves run in a coroutine, which yields in every request to the
+ * backend; guest memory and registers are only touched in between, under the
+ * big lock.  Whatever would pull the state from under it calls
+ * sdhci_quiesce() first.
+ */
+static void coroutine_fn sdhci_co_entry(void *opaque)
+{
+    SDHCIState *s = opaque;
+
+    s->co_job(s);
+    s->co = NULL;
+    aio_wait_kick();
+}
+
+/* Run @job in a coroutine, or as part of the current one */
+static void sdhci_run(SDHCIState *s, void (*job)(SDHCIState *))
+{
+    if (!s->async_dma || qemu_in_coroutine()) {
+        job(s);
+        return;
+    }
+    assert(!s->co);
+    s->co_job = job;
+    s->co_abort = false;
+    s->co = qemu_coroutine_create(sdhci_co_entry, s);
+    qemu_coroutine_enter(s->co);
+}
+
+/*
+ * Wait for the coroutine to finish.  With @abort it stops after the request in
+ * flight and leaves the registers alone; without, it completes its step.
+ */
+static void sdhci_quiesce(SDHCIState *s, bool abort)
+{
+    if (!s->co || qemu_coroutine_self() == s->co) {
+        return;
+    }
+    s->co_abort |= abort;
+    while (s->co) {
+        BlockBackend *blk = sdbus_get_blk(&s->sdbus);
+
+        if (blk) {
+            blk_drain(blk);
+        }
+        aio_poll(qemu_get_aio_context(), false);
+    }
+}
+
+/* A stopped machine must not change: let the request in flight land */
+static void sdhci_vm_state(void *opaque, bool running, RunState state)
+{
+    if (!running) {
+        sdhci_quiesce(opaque, false);
+    }
+}
+
+/* The coroutine's own DMA must not come back to a device register */
+static MemTxAttrs sdhci_dma_attrs(SDHCIState *s)
+{
+    if (s->async_dma) {
+        return (MemTxAttrs) { .memory = true };
+    }
+    return MEMTXATTRS_UNSPECIFIED;
+}
+
+/* Transfer state that ends with an error or an abort */
+static void sdhci_stop_data(SDHCIState *s)
+{
+    timer_del(s->transfer_timer);
+    s->data_count = 0;
+    s->prnsts &= ~(SDHC_DOING_READ | SDHC_DOING_WRITE |
+                   SDHC_DAT_LINE_ACTIVE | SDHC_DATA_INHIBIT |
+                   SDHC_SPACE_AVAILABLE | SDHC_DATA_AVAILABLE);
+}
+
+/* The backend failed: the guest sees corrupted data on the DAT lines */
+static void sdhci_card_error(SDHCIState *s)
+{
+    sdhci_stop_data(s);
+    if (s->errintstsen & SDHC_EISEN_DATACRC) {
+        s->errintsts |= SDHC_EIS_DATACRC;
+        s->norintsts |= SDHC_NIS_ERR;
+    }
+    sdhci_update_irq(s);
+}
+
+/* The card is being reset, unplugged or emptied under a transfer */
+static void sdhci_bus_quiesce(DeviceState *dev)
+{
+    SDHCIState *s = (SDHCIState *)dev;
+
+    if (s->co && qemu_coroutine_self() != s->co) {
+        sdhci_quiesce(s, true);
+        sdhci_card_error(s);
+    }
+}
+
+/* False if the transfer must not go on after a request to the card */
+static bool sdhci_card_moved(SDHCIState *s)
+{
+    if (s->co_abort) {
+        return false;
+    }
+    if (s->async_dma && sdbus_take_io_error(&s->sdbus)) {
+        sdhci_card_error(s);
+        return false;
+    }
+    return true;
+}
+
+static bool sdhci_card_read(SDHCIState *s, void *buf, size_t length)
+{
+    sdbus_read_data(&s->sdbus, buf, length);
+    return sdhci_card_moved(s);
+}
+
+static bool sdhci_card_write(SDHCIState *s, const void *buf, size_t length)
+{
+    sdbus_write_data(&s->sdbus, buf, length);
+    return sdhci_card_moved(s);
+}
+
 static void sdhci_reset(SDHCIState *s)
 {
     DeviceState *dev = DEVICE(s);
 
+    sdhci_quiesce(s, true);
     timer_del(s->insert_timer);
     timer_del(s->transfer_timer);
 
@@ -343,6 +470,7 @@ static void sdhci_send_command(SDHCIState *s)
     uint8_t response[16];
     int rlen;
     bool timeout = false;
+    bool failed = false;
 
     s->errintsts = 0;
     s->acmd12errsts = 0;
@@ -351,6 +479,14 @@ static void sdhci_send_command(SDHCIState *s)
 
     trace_sdhci_send_command(request.cmd, request.arg);
     rlen = sdbus_do_command(&s->sdbus, &request, response);
+    if (s->co && qemu_coroutine_self() == s->co) {
+        if (s->co_abort) {
+            return;
+        }
+        s->prnsts &= ~(SDHC_CMD_INHIBIT | SDHC_DATA_INHIBIT);
+        /* An erase has no data phase that would report its failure */
+        failed = request.cmd == 38 && sdbus_take_io_error(&s->sdbus);
+    }
 
     if (s->cmdreg & SDHC_CMD_RESPONSE) {
         if (rlen == 4) {
@@ -374,7 +510,7 @@ static void sdhci_send_command(SDHCIState *s)
             }
         }
 
-        if (!(s->quirks & SDHCI_QUIRK_NO_BUSY_IRQ) &&
+        if (!failed && !(s->quirks & SDHCI_QUIRK_NO_BUSY_IRQ) &&
             (s->norintstsen & SDHC_NISEN_TRSCMP) &&
             (s->cmdreg & SDHC_CMD_RESPONSE) == SDHC_CMD_RSP_WITH_BUSY) {
             s->norintsts |= SDHC_NIS_TRSCMP;
@@ -386,11 +522,38 @@ static void sdhci_send_command(SDHCIState *s)
     }
 
     sdhci_update_irq(s);
+    if (failed) {
+        sdhci_card_error(s);
+    }
 
     if (!timeout && (s->blksize & BLOCK_SIZE_MASK) &&
         (s->cmdreg & SDHC_CMD_DATA_PRESENT)) {
         s->data_count = 0;
         sdhci_data_transfer(s);
+    }
+}
+
+/* CMD12 ends what is in flight; any other command waits for it */
+static void sdhci_before_command(SDHCIState *s, uint8_t cmd)
+{
+    if (s->co) {
+        sdhci_quiesce(s, cmd == 12);
+        if (cmd == 12) {
+            sdhci_stop_data(s);
+        }
+    }
+}
+
+static void sdhci_issue_command(SDHCIState *s)
+{
+    const uint8_t cmd = s->cmdreg >> 8;
+
+    /* CMD17 reads the card and CMD38 erases it while being processed */
+    if (s->async_dma && (cmd == 17 || cmd == 38)) {
+        s->prnsts |= SDHC_CMD_INHIBIT | SDHC_DATA_INHIBIT;
+        sdhci_run(s, sdhci_send_command);
+    } else {
+        sdhci_send_command(s);
     }
 }
 
@@ -626,11 +789,9 @@ static uint32_t sdhci_bulk_blocks(SDHCIState *s, uint32_t bytes)
  */
 static void sdhci_dma_error(SDHCIState *s)
 {
-    timer_del(s->transfer_timer);
-    s->data_count = 0;
-    s->prnsts &= ~(SDHC_DOING_READ | SDHC_DOING_WRITE |
-                   SDHC_DAT_LINE_ACTIVE | SDHC_DATA_INHIBIT |
-                   SDHC_SPACE_AVAILABLE | SDHC_DATA_AVAILABLE);
+    sdhci_stop_data(s);
+    s->admaerr &= ~SDHC_ADMAERR_STATE_MASK;
+    s->admaerr |= SDHC_ADMAERR_STATE_ST_TFR;
     if (s->errintstsen & SDHC_EISEN_ADMAERR) {
         trace_sdhci_error("Set ADMA error flag");
         s->errintsts |= SDHC_EIS_ADMAERR;
@@ -639,26 +800,36 @@ static void sdhci_dma_error(SDHCIState *s)
     sdhci_update_irq(s);
 }
 
-/* Move @blocks between the card and guest memory at @addr, per TRNMOD */
-static MemTxResult sdhci_bulk_move(SDHCIState *s, hwaddr addr,
-                                   uint32_t blocks, MemTxAttrs attrs)
+/*
+ * Move @blocks between the card and guest memory at @addr, per TRNMOD.  False
+ * ends the transfer: the error is then already reported.
+ */
+static bool sdhci_bulk_move(SDHCIState *s, hwaddr addr,
+                            uint32_t blocks, MemTxAttrs attrs)
 {
     size_t bytes = blocks * (s->blksize & BLOCK_SIZE_MASK);
     MemTxResult res;
 
     if (s->trnmod & SDHC_TRNS_READ) {
-        sdbus_read_data(&s->sdbus, s->bounce_buffer, bytes);
+        if (!sdhci_card_read(s, s->bounce_buffer, bytes)) {
+            return false;
+        }
         res = dma_memory_write(s->dma_as, addr, s->bounce_buffer, bytes, attrs);
     } else {
         res = dma_memory_read(s->dma_as, addr, s->bounce_buffer, bytes, attrs);
-        if (res == MEMTX_OK) {
-            sdbus_write_data(&s->sdbus, s->bounce_buffer, bytes);
+        if (res == MEMTX_OK &&
+            !sdhci_card_write(s, s->bounce_buffer, bytes)) {
+            return false;
         }
     }
-    if (res == MEMTX_OK && (s->trnmod & SDHC_TRNS_BLK_CNT_EN)) {
+    if (res != MEMTX_OK) {
+        sdhci_dma_error(s);
+        return false;
+    }
+    if (s->trnmod & SDHC_TRNS_BLK_CNT_EN) {
         s->blkcnt -= blocks;
     }
-    return res;
+    return true;
 }
 
 /* Multi block SDMA transfer */
@@ -692,9 +863,8 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
                                                 boundary_count : UINT32_MAX);
 
             if (blocks) {
-                if (sdhci_bulk_move(s, s->sdmasysad, blocks,
-                                    MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
-                    sdhci_dma_error(s);
+                if (!sdhci_bulk_move(s, s->sdmasysad, blocks,
+                                     sdhci_dma_attrs(s))) {
                     return;
                 }
                 s->sdmasysad += blocks * block_size;
@@ -704,8 +874,9 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
                 }
                 continue;
             }
-            if (s->data_count == 0) {
-                sdbus_read_data(&s->sdbus, s->fifo_buffer, block_size);
+            if (s->data_count == 0 &&
+                !sdhci_card_read(s, s->fifo_buffer, block_size)) {
+                return;
             }
             begin = s->data_count;
             if (((boundary_count + begin) < block_size) && page_aligned) {
@@ -717,7 +888,7 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
             }
             if (dma_memory_write(s->dma_as, s->sdmasysad,
                                  &s->fifo_buffer[begin], s->data_count - begin,
-                                 MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                                 sdhci_dma_attrs(s)) != MEMTX_OK) {
                 sdhci_dma_error(s);
                 return;
             }
@@ -739,9 +910,8 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
                                                 boundary_count : UINT32_MAX);
 
             if (blocks) {
-                if (sdhci_bulk_move(s, s->sdmasysad, blocks,
-                                    MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
-                    sdhci_dma_error(s);
+                if (!sdhci_bulk_move(s, s->sdmasysad, blocks,
+                                     sdhci_dma_attrs(s))) {
                     return;
                 }
                 s->sdmasysad += blocks * block_size;
@@ -761,13 +931,15 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
             }
             if (dma_memory_read(s->dma_as, s->sdmasysad,
                                 &s->fifo_buffer[begin], s->data_count - begin,
-                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                                sdhci_dma_attrs(s)) != MEMTX_OK) {
                 sdhci_dma_error(s);
                 return;
             }
             s->sdmasysad += s->data_count - begin;
             if (s->data_count == block_size) {
-                sdbus_write_data(&s->sdbus, s->fifo_buffer, block_size);
+                if (!sdhci_card_write(s, s->fifo_buffer, block_size)) {
+                    return;
+                }
                 s->data_count = 0;
                 if (s->trnmod & SDHC_TRNS_BLK_CNT_EN) {
                     s->blkcnt--;
@@ -797,14 +969,17 @@ static void sdhci_sdma_transfer_single_block(SDHCIState *s)
     MemTxResult res;
 
     if (s->trnmod & SDHC_TRNS_READ) {
-        sdbus_read_data(&s->sdbus, s->fifo_buffer, datacnt);
+        if (!sdhci_card_read(s, s->fifo_buffer, datacnt)) {
+            return;
+        }
         res = dma_memory_write(s->dma_as, s->sdmasysad, s->fifo_buffer,
-                               datacnt, MEMTXATTRS_UNSPECIFIED);
+                               datacnt, sdhci_dma_attrs(s));
     } else {
         res = dma_memory_read(s->dma_as, s->sdmasysad, s->fifo_buffer,
-                              datacnt, MEMTXATTRS_UNSPECIFIED);
-        if (res == MEMTX_OK) {
-            sdbus_write_data(&s->sdbus, s->fifo_buffer, datacnt);
+                              datacnt, sdhci_dma_attrs(s));
+        if (res == MEMTX_OK &&
+            !sdhci_card_write(s, s->fifo_buffer, datacnt)) {
+            return;
         }
     }
     if (res != MEMTX_OK) {
@@ -844,7 +1019,7 @@ static void get_adma_description(SDHCIState *s, ADMADescr *dscr)
     switch (SDHC_DMA_TYPE(s->hostctl1)) {
     case SDHC_CTRL_ADMA2_32:
         dma_memory_read(s->dma_as, entry_addr, &adma2, sizeof(adma2),
-                        MEMTXATTRS_UNSPECIFIED);
+                        sdhci_dma_attrs(s));
         adma2 = le64_to_cpu(adma2);
         /*
          * The spec does not specify endianness of descriptor table.
@@ -857,7 +1032,7 @@ static void get_adma_description(SDHCIState *s, ADMADescr *dscr)
         break;
     case SDHC_CTRL_ADMA1_32:
         dma_memory_read(s->dma_as, entry_addr, &adma1, sizeof(adma1),
-                        MEMTXATTRS_UNSPECIFIED);
+                        sdhci_dma_attrs(s));
         adma1 = le32_to_cpu(adma1);
         dscr->addr = (hwaddr)(adma1 & 0xFFFFF000);
         dscr->attr = (uint8_t)extract32(adma1, 0, 7);
@@ -870,12 +1045,12 @@ static void get_adma_description(SDHCIState *s, ADMADescr *dscr)
         break;
     case SDHC_CTRL_ADMA2_64:
         dma_memory_read(s->dma_as, entry_addr, &dscr->attr, 1,
-                        MEMTXATTRS_UNSPECIFIED);
+                        sdhci_dma_attrs(s));
         dma_memory_read(s->dma_as, entry_addr + 2, &dscr->length, 2,
-                        MEMTXATTRS_UNSPECIFIED);
+                        sdhci_dma_attrs(s));
         dscr->length = le16_to_cpu(dscr->length);
         dma_memory_read(s->dma_as, entry_addr + 4, &dscr->addr, 8,
-                        MEMTXATTRS_UNSPECIFIED);
+                        sdhci_dma_attrs(s));
         dscr->addr = le64_to_cpu(dscr->addr);
         dscr->attr &= (uint8_t) ~0xC0;
         dscr->incr = 12;
@@ -932,10 +1107,10 @@ static void sdhci_do_adma(SDHCIState *s)
                     uint32_t blocks = sdhci_bulk_blocks(s, length);
 
                     if (blocks) {
-                        res = sdhci_bulk_move(s, dscr.addr, blocks, attrs);
-                        if (res != MEMTX_OK) {
-                            break;
+                        if (!sdhci_bulk_move(s, dscr.addr, blocks, attrs)) {
+                            return;
                         }
+                        res = MEMTX_OK;
                         dscr.addr += blocks * block_size;
                         length -= blocks * block_size;
                         if ((s->trnmod & SDHC_TRNS_BLK_CNT_EN) && !s->blkcnt) {
@@ -943,8 +1118,9 @@ static void sdhci_do_adma(SDHCIState *s)
                         }
                         continue;
                     }
-                    if (s->data_count == 0) {
-                        sdbus_read_data(&s->sdbus, s->fifo_buffer, block_size);
+                    if (s->data_count == 0 &&
+                        !sdhci_card_read(s, s->fifo_buffer, block_size)) {
+                        return;
                     }
                     begin = s->data_count;
                     if ((length + begin) < block_size) {
@@ -978,10 +1154,10 @@ static void sdhci_do_adma(SDHCIState *s)
                     uint32_t blocks = sdhci_bulk_blocks(s, length);
 
                     if (blocks) {
-                        res = sdhci_bulk_move(s, dscr.addr, blocks, attrs);
-                        if (res != MEMTX_OK) {
-                            break;
+                        if (!sdhci_bulk_move(s, dscr.addr, blocks, attrs)) {
+                            return;
                         }
+                        res = MEMTX_OK;
                         dscr.addr += blocks * block_size;
                         length -= blocks * block_size;
                         if ((s->trnmod & SDHC_TRNS_BLK_CNT_EN) && !s->blkcnt) {
@@ -1006,7 +1182,10 @@ static void sdhci_do_adma(SDHCIState *s)
                     }
                     dscr.addr += s->data_count - begin;
                     if (s->data_count == block_size) {
-                        sdbus_write_data(&s->sdbus, s->fifo_buffer, block_size);
+                        if (!sdhci_card_write(s, s->fifo_buffer,
+                                              block_size)) {
+                            return;
+                        }
                         s->data_count = 0;
                         if (s->trnmod & SDHC_TRNS_BLK_CNT_EN) {
                             s->blkcnt--;
@@ -1018,8 +1197,6 @@ static void sdhci_do_adma(SDHCIState *s)
                 }
             }
             if (res != MEMTX_OK) {
-                s->admaerr &= ~SDHC_ADMAERR_STATE_MASK;
-                s->admaerr |= SDHC_ADMAERR_STATE_ST_TFR;
                 sdhci_dma_error(s);
                 return;
             }
@@ -1077,44 +1254,52 @@ static void sdhci_do_adma(SDHCIState *s)
 
 /* Perform data transfer according to controller configuration */
 
+static void sdhci_dma_transfer(SDHCIState *s)
+{
+    switch (SDHC_DMA_TYPE(s->hostctl1)) {
+    case SDHC_CTRL_SDMA:
+        sdhci_sdma_transfer(s);
+        break;
+    case SDHC_CTRL_ADMA1_32:
+        if (!(s->capareg & R_SDHC_CAPAB_ADMA1_MASK)) {
+            trace_sdhci_error("ADMA1 not supported");
+            break;
+        }
+
+        sdhci_do_adma(s);
+        break;
+    case SDHC_CTRL_ADMA2_32:
+        if (!(s->capareg & R_SDHC_CAPAB_ADMA2_MASK)) {
+            trace_sdhci_error("ADMA2 not supported");
+            break;
+        }
+
+        sdhci_do_adma(s);
+        break;
+    case SDHC_CTRL_ADMA2_64:
+        if (!(s->capareg & R_SDHC_CAPAB_ADMA2_MASK) ||
+                !(s->capareg & R_SDHC_CAPAB_BUS64BIT_MASK)) {
+            trace_sdhci_error("64 bit ADMA not supported");
+            break;
+        }
+
+        sdhci_do_adma(s);
+        break;
+    default:
+        trace_sdhci_error("Unsupported DMA type");
+        break;
+    }
+}
+
 static void sdhci_data_transfer(void *opaque)
 {
     SDHCIState *s = (SDHCIState *)opaque;
 
+    if (s->co && qemu_coroutine_self() != s->co) {
+        return; /* it goes on by itself */
+    }
     if (s->trnmod & SDHC_TRNS_DMA) {
-        switch (SDHC_DMA_TYPE(s->hostctl1)) {
-        case SDHC_CTRL_SDMA:
-            sdhci_sdma_transfer(s);
-            break;
-        case SDHC_CTRL_ADMA1_32:
-            if (!(s->capareg & R_SDHC_CAPAB_ADMA1_MASK)) {
-                trace_sdhci_error("ADMA1 not supported");
-                break;
-            }
-
-            sdhci_do_adma(s);
-            break;
-        case SDHC_CTRL_ADMA2_32:
-            if (!(s->capareg & R_SDHC_CAPAB_ADMA2_MASK)) {
-                trace_sdhci_error("ADMA2 not supported");
-                break;
-            }
-
-            sdhci_do_adma(s);
-            break;
-        case SDHC_CTRL_ADMA2_64:
-            if (!(s->capareg & R_SDHC_CAPAB_ADMA2_MASK) ||
-                    !(s->capareg & R_SDHC_CAPAB_BUS64BIT_MASK)) {
-                trace_sdhci_error("64 bit ADMA not supported");
-                break;
-            }
-
-            sdhci_do_adma(s);
-            break;
-        default:
-            trace_sdhci_error("Unsupported DMA type");
-            break;
-        }
+        sdhci_run(s, sdhci_dma_transfer);
     } else {
         if ((s->trnmod & SDHC_TRNS_READ) && sdbus_data_ready(&s->sdbus)) {
             s->prnsts |= SDHC_DOING_READ | SDHC_DATA_INHIBIT |
@@ -1201,6 +1386,11 @@ static uint64_t sdhci_read(void *opaque, hwaddr offset, unsigned size)
                          sdbus_get_dat_lines(&s->sdbus));
         ret = FIELD_DP32(ret, SDHC_PRNSTS, CMD_LVL,
                          sdbus_get_cmd_line(&s->sdbus));
+        if (s->co && (s->co_job == sdhci_send_command ?
+                      (s->cmdreg >> 8) == 38 :
+                      !(s->trnmod & SDHC_TRNS_READ))) {
+            ret &= ~SDHC_PRNSTS_DAT0;
+        }
         break;
     case SDHC_HOSTCTL:
         ret = s->hostctl1 | (s->pwrcon << 8) | (s->blkgap << 16) |
@@ -1290,10 +1480,18 @@ static inline void sdhci_reset_write(SDHCIState *s, uint8_t value)
         sdhci_reset(s);
         break;
     case SDHC_RESET_CMD:
+        if (s->co && s->co_job == sdhci_send_command) {
+            sdhci_quiesce(s, true);
+            s->prnsts &= ~SDHC_DATA_INHIBIT;
+        }
         s->prnsts &= ~SDHC_CMD_INHIBIT;
         s->norintsts &= ~SDHC_NIS_CMDCMP;
         break;
     case SDHC_RESET_DATA:
+        if (s->async_dma) {
+            sdhci_quiesce(s, true);
+            timer_del(s->transfer_timer);
+        }
         s->data_count = 0;
         s->prnsts &= ~(SDHC_SPACE_AVAILABLE | SDHC_DATA_AVAILABLE |
                 SDHC_DOING_READ | SDHC_DOING_WRITE |
@@ -1321,14 +1519,14 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
 
     switch (offset & ~0x3) {
     case SDHC_SYSAD:
-        if (!TRANSFERRING_DATA(s->prnsts)) {
+        if (!TRANSFERRING_DATA(s->prnsts) && !s->co) {
             s->sdmasysad = (s->sdmasysad & mask) | value;
             MASKED_WRITE(s->sdmasysad, mask, value);
             /* Writing to last byte of sdmasysad might trigger transfer */
             if (!(mask & 0xFF000000) && s->blkcnt &&
                 (s->blksize & BLOCK_SIZE_MASK) &&
                 SDHC_DMA_TYPE(s->hostctl1) == SDHC_CTRL_SDMA) {
-                sdhci_sdma_transfer(s);
+                sdhci_run(s, sdhci_sdma_transfer);
             }
         }
         break;
@@ -1368,6 +1566,10 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
         MASKED_WRITE(s->argument, mask, value);
         break;
     case SDHC_TRNMOD:
+        /* Before CMDREG changes under a command that is still running */
+        if (!(mask & 0xFF000000)) {
+            sdhci_before_command(s, (value >> 24) & 0x3f);
+        }
         /*
          * DMA can be enabled only if it is supported as indicated by
          * capabilities register
@@ -1389,7 +1591,7 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
             break;
         }
 
-        sdhci_send_command(s);
+        sdhci_issue_command(s);
         break;
     case  SDHC_BDATA:
         if (sdhci_buff_access_is_sequential(s, offset - SDHC_BDATA)) {
@@ -1613,6 +1815,9 @@ void sdhci_common_realize(SDHCIState *s, Error **errp)
 
     memory_region_init_io(&s->iomem, OBJECT(s), s->io_ops, s, "sdhci",
                           SDHC_REGISTERS_MAP_SIZE);
+    if (s->async_dma) {
+        s->vm_state = qemu_add_vm_change_state_handler(sdhci_vm_state, s);
+    }
 }
 
 void sdhci_common_unrealize(SDHCIState *s)
@@ -1624,6 +1829,11 @@ void sdhci_common_unrealize(SDHCIState *s)
      * However to avoid double-free and/or use-after-free we still nullify
      * this variable (better safe than sorry!).
      */
+    sdhci_quiesce(s, true);
+    if (s->vm_state) {
+        qemu_del_vm_change_state_handler(s->vm_state);
+        s->vm_state = NULL;
+    }
     g_free(s->fifo_buffer);
     s->fifo_buffer = NULL;
 }
@@ -1704,6 +1914,7 @@ static const Property sdhci_sysbus_properties[] = {
                      false),
     DEFINE_PROP_LINK("dma", SDHCIState,
                      dma_mr, TYPE_MEMORY_REGION, MemoryRegion *),
+    DEFINE_PROP_BOOL("x-async-dma", SDHCIState, async_dma, false),
     DEFINE_PROP_BOOL("wp-inverted", SDHCIState,
                      wp_inverted, false),
 };
@@ -1782,6 +1993,7 @@ static void sdhci_bus_class_init(ObjectClass *klass, void *data)
 
     sbc->set_inserted = sdhci_set_inserted;
     sbc->set_readonly = sdhci_set_readonly;
+    sbc->quiesce = sdhci_bus_quiesce;
 }
 
 /* --- qdev i.MX eSDHC --- */

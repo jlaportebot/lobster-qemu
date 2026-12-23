@@ -28,6 +28,8 @@
 #include "hw/pci/pci_device.h"
 #include "hw/sysbus.h"
 #include "hw/sd/sd.h"
+#include "qemu/coroutine.h"
+#include "system/runstate.h"
 #include "qom/object.h"
 
 /* SD/MMC host controller state */
@@ -108,6 +110,17 @@ struct SDHCIState {
      * to be protected. Set wp_inverted to invert the signal.
      */
     bool wp_inverted;
+
+    /*
+     * With x-async-dma, DMA and slow commands run in a coroutine, so that a
+     * slow backend does not hold up the machine.  It exists only between
+     * requests to the backend and never across a stopped VM.
+     */
+    bool async_dma;
+    Coroutine *co;
+    void (*co_job)(struct SDHCIState *s);
+    bool co_abort;
+    VMChangeStateEntry *vm_state;
 };
 typedef struct SDHCIState SDHCIState;
 
