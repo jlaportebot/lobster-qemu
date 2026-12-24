@@ -366,13 +366,11 @@ static int bcm2712_pcie_map_irq(PCIDevice *dev, int pin)
     return pin;
 }
 
-static void bcm2712_pcie_realize(DeviceState *dev, Error **errp)
+/* The register block and the lines towards the board */
+static void bcm2712_pcie_init_pins(BCM2712PCIeState *s)
 {
-    BCM2712PCIeState *s = BCM2712_PCIE(dev);
-    PCIHostState *host = PCI_HOST_BRIDGE(dev);
+    DeviceState *dev = DEVICE(s);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
-    g_autofree char *root_name = g_strdup_printf("%s-root", s->bus_name);
-    PCIDevice *port;
 
     memory_region_init_io(&s->iomem, OBJECT(s), &bcm2712_pcie_ops, s,
                           TYPE_BCM2712_PCIE, BCM2712_PCIE_REGS_SIZE);
@@ -381,7 +379,11 @@ static void bcm2712_pcie_realize(DeviceState *dev, Error **errp)
         sysbus_init_irq(sbd, &s->intx[i]);
     }
     qdev_init_gpio_in_named(dev, bcm2712_pcie_bridge_reset, "bridge-reset", 1);
+}
 
+/* The PCI memory space and the CPU's windows into it */
+static void bcm2712_pcie_init_outbound(BCM2712PCIeState *s)
+{
     memory_region_init(&s->pci_mem, OBJECT(s), "bcm2712-pcie-mem", UINT64_MAX);
     memory_region_init_io(&s->pci_mem_void, OBJECT(s), &bcm2712_pcie_void_ops,
                           s, "bcm2712-pcie-void", UINT64_MAX);
@@ -399,6 +401,14 @@ static void bcm2712_pcie_realize(DeviceState *dev, Error **errp)
         memory_region_add_subregion_overlap(get_system_memory(), 0,
                                             &s->outbound[n], -1);
     }
+}
+
+/* The root bus, with every master on it behind the inbound windows */
+static void bcm2712_pcie_init_bus(BCM2712PCIeState *s)
+{
+    DeviceState *dev = DEVICE(s);
+    PCIHostState *host = PCI_HOST_BRIDGE(dev);
+    g_autofree char *root_name = g_strdup_printf("%s-root", s->bus_name);
 
     host->bus = pci_register_root_bus(dev, root_name, bcm2712_pcie_set_irq,
                                       bcm2712_pcie_map_irq, s, &s->pci_mem,
@@ -416,6 +426,17 @@ static void bcm2712_pcie_realize(DeviceState *dev, Error **errp)
     address_space_init(&s->dma_as, MEMORY_REGION(&s->dma_mr),
                        "bcm2712-pcie-dma");
     pci_setup_iommu(host->bus, &bcm2712_pcie_iommu_ops, s);
+}
+
+static void bcm2712_pcie_realize(DeviceState *dev, Error **errp)
+{
+    BCM2712PCIeState *s = BCM2712_PCIE(dev);
+    PCIHostState *host = PCI_HOST_BRIDGE(dev);
+    PCIDevice *port;
+
+    bcm2712_pcie_init_pins(s);
+    bcm2712_pcie_init_outbound(s);
+    bcm2712_pcie_init_bus(s);
 
     port = pci_new(PCI_DEVFN(0, 0), TYPE_BCM2712_ROOT_PORT);
     object_property_add_child(OBJECT(s), "root-port", OBJECT(port));
