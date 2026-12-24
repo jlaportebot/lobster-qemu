@@ -25,6 +25,10 @@ BAD_RE = re.compile("|".join((
 
 # (pattern, why it is expected on this machine)
 KNOWN = (
+    (r"macb 1f00100000\.ethernet: probe with driver macb failed with error -5",
+     "the Ethernet MAC of RP1 is not modelled yet (stage S4)"),
+    (r"dwc3 1f00[23]00000\.usb: this is not a DesignWare USB3 DRD Core",
+     "the USB controllers of RP1 are not modelled yet (stage S5)"),
     (r"KASLR disabled due to lack of seed", "no firmware to add kaslr-seed"),
     (r"OF: reserved mem: invalid reg property size in 'linux,cma'",
      "a tree fix-up of the firmware, not applied"),

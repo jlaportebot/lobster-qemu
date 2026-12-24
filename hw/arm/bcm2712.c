@@ -672,17 +672,17 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
                                   qdev_get_gpio_in(gicdev, 0x80 + i));
         }
 
-        /* RP1 MIP MSI Controller 1 - 8 SPIs starting at SPI 0xF7 (247) with offset 8 */
+        /* RP1 MIP MSI Controller 1 - 8 SPIs from 247 with offset 8 */
         for (i = 0; i < 8; i++) {
             qdev_connect_gpio_out(DEVICE(&ps->rp1.mip_msi1), i,
                                   qdev_get_gpio_in(gicdev, 0xF7 + i));
         }
 
         /* Map MSI controllers at their AXI bus addresses (from DT) */
-        /* msi-controller@130000: reg = <0x10 0x130000 0x00 0xc0> -> 0x1000130000 */
+        /* msi-controller@130000 in the device tree */
         memory_region_add_subregion(get_system_memory(), 0x1000130000ULL,
                                     &ps->rp1.mip_msi0.mmio);
-        /* msi-controller@131000: reg = <0x10 0x131000 0x00 0xc0> -> 0x1000131000 */
+        /* msi-controller@131000 in the device tree */
         memory_region_add_subregion(get_system_memory(), 0x1000131000ULL,
                                     &ps->rp1.mip_msi1.mmio);
     }
