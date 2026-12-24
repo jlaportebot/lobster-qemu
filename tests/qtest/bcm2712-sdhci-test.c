@@ -200,19 +200,28 @@ static void copy_segments(Card *card, const uint32_t *sizes, int count,
     }
 }
 
+#define SLOW_LIMIT_US (30 * G_USEC_PER_SEC)
+
 /*
- * Wait for the end of the transfer.  A long ADMA table continues on a timer,
- * so the virtual clock has to move.
+ * Wait for one of the status bits in @mask.  A long ADMA table continues on a
+ * timer, so the virtual clock has to move; the card I/O takes host time, so
+ * the deadline is a real one.
  */
-static void wait_complete(Card *card)
+static uint16_t wait_status(Card *card, uint16_t mask)
 {
+    const int64_t deadline = g_get_monotonic_time() + SLOW_LIMIT_US;
     uint16_t status = 0;
 
-    for (int i = 0; i < 1000 && !(status & INT_TRSCMP); i++) {
+    while (!(status & mask) && g_get_monotonic_time() < deadline) {
         qtest_clock_step(card->qts, STEP_NS);
         status = qtest_readw(card->qts, SDHCI_BASE + R_NORINTSTS);
     }
-    g_assert(status & INT_TRSCMP);
+    return status;
+}
+
+static void wait_complete(Card *card)
+{
+    g_assert(wait_status(card, INT_TRSCMP) & INT_TRSCMP);
 }
 
 static void transfer_start(Card *card, uint64_t block, uint32_t blocks,
@@ -343,7 +352,7 @@ static void check_boundary_stop(Card *card, uint32_t blocks,
     qtest_memset(card->qts, BUF_ADDR, 0, 2 * boundary);
     qtest_writel(card->qts, SDHCI_BASE + R_SDMA, BUF_ADDR);
     transfer_start(card, 9, blocks, true, HOSTCTL_SDMA, BLOCK);
-    g_assert_cmphex(qtest_readw(card->qts, SDHCI_BASE + R_NORINTSTS) &
+    g_assert_cmphex(wait_status(card, INT_DMA | INT_TRSCMP) &
                     (INT_DMA | INT_TRSCMP), ==, INT_DMA);
     g_assert_cmpuint(qtest_readw(card->qts, SDHCI_BASE + R_BLKSIZE + 2), ==,
                      blocks - boundary / BLOCK);
@@ -559,7 +568,6 @@ static void test_block_count(const void *opaque)
  */
 #define SLOW_DRIVE "format=raw,file=%s,throttling.iops-total=1"
 #define SLOW_STEP_NS (100 * 1000 * 1000)
-#define SLOW_LIMIT_US (30 * G_USEC_PER_SEC)
 #define PRNSTS_CMD_INHIBIT  (1u << 0)
 #define PRNSTS_DATA_INHIBIT (1u << 1)
 #define PRNSTS_DAT_ACTIVE   (1u << 2)
@@ -601,7 +609,13 @@ static void wait_slow(Card *card, uint16_t wanted)
     g_assert_cmphex(interrupts(card) & wanted, ==, wanted);
 }
 
-/* Start a four descriptor write that the throttle keeps in flight */
+static void spend_budget(Card *card);
+
+/*
+ * Start a four descriptor write that the throttle keeps in flight.  On a new
+ * SLOW_DRIVE its first request passes at once; call spend_budget() first where
+ * no block of the transfer may be counted before the clock is stepped.
+ */
 static uint8_t *start_pending_write(Card *card)
 {
     uint8_t *data = pattern(PENDING_BLOCKS * BLOCK, 11);
@@ -780,19 +794,80 @@ static void test_async_stop_and_migrate(void)
     card_stop(&card);
 }
 
+#define PRNSTS_CARD     (1u << 16)
+#define INT_REMOVE      0x80
+
+/* The card is gone: the transfer ended with an error and nothing follows */
+static void assert_removed(Card *card)
+{
+    for (int i = 0; i < 2; i++) {
+        g_assert_cmphex(present_state(card) &
+                        (PRNSTS_CARD | PRNSTS_CMD_INHIBIT | PRNSTS_BUSY),
+                        ==, 0);
+        g_assert_cmphex(interrupts(card) &
+                        (INT_REMOVE | INT_ERR | INT_TRSCMP | INT_DMA),
+                        ==, INT_REMOVE | INT_ERR);
+        g_assert_cmphex(qtest_readw(card->qts, SDHCI_BASE + R_ERRINTSTS), ==,
+                        ERR_DATA_CRC);
+        g_assert_cmpuint(qtest_readw(card->qts, SDHCI_BASE + R_BLKCNT), ==,
+                         PENDING_BLOCKS);
+        qtest_clock_step(card->qts, 10LL * SLOW_STEP_NS);
+    }
+}
+
 static void test_async_eject(void)
 {
     g_autofree uint8_t *data = NULL;
     Card card;
 
     card_start_drive(&card, SDHC_BYTES, SLOW_DRIVE);
+    spend_budget(&card);
     data = start_pending_write(&card);
     assert_pending(&card);
+    g_assert_cmpuint(qtest_readw(card.qts, SDHCI_BASE + R_BLKCNT), ==,
+                     PENDING_BLOCKS);
     qtest_qmp_assert_success(card.qts, "{'execute': 'eject', 'arguments':"
                              " {'device': 'sd0', 'force': true}}");
-    qtest_clock_step(card.qts, 10LL * SLOW_STEP_NS);
-    present_state(&card);
+    assert_removed(&card);
     assert_qmp_quick(card.qts);
+    card_stop(&card);
+}
+
+/* The same under a multi block read: guest memory stays as it was */
+static void test_async_eject_read(void)
+{
+    const size_t length = PENDING_BLOCKS * BLOCK;
+    g_autofree uint8_t *data = pattern(length, 39);
+    g_autofree uint8_t *zero = g_malloc0(length);
+    g_autofree uint8_t *got = g_malloc(length);
+    Card card;
+    int fd;
+
+    card_start_drive(&card, SDHC_BYTES, SLOW_DRIVE);
+    fd = open(card.path, O_WRONLY);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(pwrite(fd, data, length, PENDING_FIRST * BLOCK), ==,
+                    length);
+    close(fd);
+    spend_budget(&card);
+    set_descriptors(&card, pending_sizes, G_N_ELEMENTS(pending_sizes));
+    copy_segments(&card, pending_sizes, G_N_ELEMENTS(pending_sizes), zero,
+                  true);
+    qtest_writel(card.qts, SDHCI_BASE + R_ADMA, DESC_ADDR);
+    qtest_writel(card.qts, SDHCI_BASE + R_ADMA + 4, 0);
+    transfer_start(&card, PENDING_FIRST, PENDING_BLOCKS, true,
+                   HOSTCTL_ADMA2_64, BLOCK);
+    /* a read does not hold DAT0 low, unlike what assert_pending() expects */
+    g_assert_cmphex(present_state(&card) &
+                    (PRNSTS_DATA_INHIBIT | PRNSTS_DAT_ACTIVE),
+                    ==, PRNSTS_DATA_INHIBIT | PRNSTS_DAT_ACTIVE);
+    g_assert_cmphex(interrupts(&card) & INT_TRSCMP, ==, 0);
+    qtest_qmp_assert_success(card.qts, "{'execute': 'eject', 'arguments':"
+                             " {'device': 'sd0', 'force': true}}");
+    assert_removed(&card);
+    copy_segments(&card, pending_sizes, G_N_ELEMENTS(pending_sizes), got,
+                  false);
+    g_assert(memcmp(got, zero, length) == 0);
     card_stop(&card);
 }
 
@@ -922,20 +997,50 @@ static void test_async_reset_cmd(void)
     card_stop(&card);
 }
 
-/* ... but it ends a command that is still on the CMD line: an erase */
+/*
+ * Use up the throttle's budget with @data at block 8.  The clock must stand
+ * still: the first request passes without it, and every step that would be
+ * taken while the host works refills the budget.
+ */
+static void spend_budget_with(Card *card, uint8_t *data)
+{
+    const int64_t deadline = g_get_monotonic_time() + SLOW_LIMIT_US;
+
+    write_eight(card, data);
+    while (!(interrupts(card) & INT_TRSCMP) &&
+           g_get_monotonic_time() < deadline) {
+        g_usleep(1000);
+    }
+    g_assert_cmphex(interrupts(card) & INT_TRSCMP, ==, INT_TRSCMP);
+}
+
+/*
+ * Put @data at block 8 of a slow card whose next request stays pending.  Guest
+ * memory at BUF_ADDR is cleared.
+ */
+static void slow_card_with_data(Card *card, uint8_t *data)
+{
+    card_start_drive(card, SDHC_BYTES, SLOW_DRIVE);
+    spend_budget_with(card, data);
+    qtest_memset(card->qts, BUF_ADDR, 0, 8 * BLOCK);
+}
+
+/*
+ * ... and takes only the response of an erase: its busy phase still ends with
+ * transfer complete
+ */
 static void test_async_reset_erase(void)
 {
     g_autofree uint8_t *data = pattern(8 * BLOCK, 23);
     Card card;
 
-    card_start_drive(&card, SDHC_BYTES, SLOW_DRIVE);
-    write_eight(&card, data);
-    wait_slow(&card, INT_TRSCMP);
+    slow_card_with_data(&card, data);
     erase_start(&card, 8, 15);
     qtest_writeb(card.qts, SDHCI_BASE + R_SWRST, RESET_CMD);
     g_assert_cmphex(present_state(&card) &
                     (PRNSTS_CMD_INHIBIT | PRNSTS_DATA_INHIBIT), ==, 0);
-    g_assert_cmphex(interrupts(&card) & (INT_CMDCMP | INT_TRSCMP), ==, 0);
+    wait_slow(&card, INT_TRSCMP);
+    g_assert_cmphex(interrupts(&card) & (INT_CMDCMP | INT_ERR), ==, 0);
     assert_usable(&card);
     card_stop(&card);
 }
@@ -968,6 +1073,303 @@ static void test_cmd23_paths(void)
                                        " -trace sdbus_write"));
 }
 
+/* One block at @block with CMD17 or CMD24; @mode selects SDMA or PIO */
+static void single_start(Card *card, int cmd, uint64_t block, uint16_t mode)
+{
+    qtest_writew(card->qts, SDHCI_BASE + R_NORINTSTS, 0xffff);
+    qtest_writew(card->qts, SDHCI_BASE + R_ERRINTSTS, 0xffff);
+    qtest_writeb(card->qts, SDHCI_BASE + R_HOSTCTL1, HOSTCTL_SDMA);
+    qtest_writel(card->qts, SDHCI_BASE + R_SDMA, BUF_ADDR);
+    qtest_writew(card->qts, SDHCI_BASE + R_BLKSIZE,
+                 BLOCK | SDMA_BOUNDARY_512K);
+    qtest_writew(card->qts, SDHCI_BASE + R_BLKCNT, 1);
+    qtest_writel(card->qts, SDHCI_BASE + R_ARG, card_arg(card, block));
+    qtest_writel(card->qts, SDHCI_BASE + R_TRNMOD,
+                 mode | TRN_BLKCNT |
+                 (((cmd << 8) | RSP_48 | CMD_DATA) << 16));
+}
+
+static void spend_budget(Card *card)
+{
+    g_autofree uint8_t *data = pattern(8 * BLOCK, 37);
+
+    spend_budget_with(card, data);
+}
+
+static void assert_lines_free(Card *card)
+{
+    g_assert_cmphex(present_state(card) &
+                    (PRNSTS_CMD_INHIBIT | PRNSTS_DATA_INHIBIT |
+                     PRNSTS_DAT_ACTIVE), ==, 0);
+}
+
+static void assert_guest_block(Card *card, const uint8_t *want)
+{
+    uint8_t got[BLOCK];
+
+    qtest_memread(card->qts, BUF_ADDR, got, BLOCK);
+    g_assert(memcmp(got, want, BLOCK) == 0);
+}
+
+/* A DAT line reset drops the data of a CMD17 that is still in flight */
+static void test_async_reset_data_read(void)
+{
+    g_autofree uint8_t *data = pattern(8 * BLOCK, 31);
+    g_autofree uint8_t *zero = g_malloc0(BLOCK);
+    Card card;
+
+    slow_card_with_data(&card, data);
+    single_start(&card, 17, 8, TRN_DMA | TRN_READ);
+    qtest_writeb(card.qts, SDHCI_BASE + R_SWRST, RESET_DATA);
+    assert_lines_free(&card);
+    qtest_clock_step(card.qts, 10LL * SLOW_STEP_NS);
+    g_assert_cmphex(interrupts(&card) & (INT_TRSCMP | INT_DMA), ==, 0);
+    assert_guest_block(&card, zero);
+    command(&card, 12, 0, RSP_48_BUSY); /* the card still offers its block */
+    assert_usable(&card);
+    card_stop(&card);
+}
+
+static void test_async_reset_data_erase(void)
+{
+    g_autofree uint8_t *data = pattern(8 * BLOCK, 32);
+    Card card;
+
+    slow_card_with_data(&card, data);
+    erase_start(&card, 8, 15);
+    qtest_writeb(card.qts, SDHCI_BASE + R_SWRST, RESET_DATA);
+    assert_lines_free(&card);
+    qtest_clock_step(card.qts, 10LL * SLOW_STEP_NS);
+    g_assert_cmphex(interrupts(&card) & INT_TRSCMP, ==, 0);
+    assert_usable(&card);
+    card_stop(&card);
+}
+
+/* A CMD line reset drops the response, not the data that CMD17 asked for */
+static void test_async_reset_cmd_read(void)
+{
+    g_autofree uint8_t *data = pattern(8 * BLOCK, 33);
+    Card card;
+
+    slow_card_with_data(&card, data);
+    single_start(&card, 17, 8, TRN_DMA | TRN_READ);
+    qtest_writeb(card.qts, SDHCI_BASE + R_SWRST, RESET_CMD);
+    g_assert_cmphex(present_state(&card) &
+                    (PRNSTS_CMD_INHIBIT | PRNSTS_DATA_INHIBIT), ==,
+                    PRNSTS_DATA_INHIBIT);
+    wait_slow(&card, INT_TRSCMP);
+    g_assert_cmphex(interrupts(&card) & INT_CMDCMP, ==, 0);
+    assert_lines_free(&card);
+    assert_guest_block(&card, data);
+    card_stop(&card);
+}
+
+/* CMD12 aborting a command in flight frees the CMD line too */
+static void test_async_stop_erase(void)
+{
+    g_autofree uint8_t *data = pattern(8 * BLOCK, 34);
+    Card card;
+
+    slow_card_with_data(&card, data);
+    erase_start(&card, 8, 15);
+    command(&card, 12, 0, RSP_48_BUSY);
+    assert_lines_free(&card);
+    assert_usable(&card);
+    card_stop(&card);
+}
+
+static void add_line_reset_tests(void)
+{
+    qtest_add_func("/bcm2712-sdhci/async/reset-data-read",
+                   test_async_reset_data_read);
+    qtest_add_func("/bcm2712-sdhci/async/reset-data-erase",
+                   test_async_reset_data_erase);
+    qtest_add_func("/bcm2712-sdhci/async/reset-cmd-read",
+                   test_async_reset_cmd_read);
+    qtest_add_func("/bcm2712-sdhci/async/stop-erase", test_async_stop_erase);
+}
+
+/* The host fails every access to sector 160 */
+#define BAD_SECTOR      160
+#define FAILING_DRIVE(event) \
+    "driver=raw,file.driver=blkdebug,file.image.filename=%s," \
+    "file.inject-error.0.event=" event "," \
+    "file.inject-error.0.sector=160"
+#define R_BDATA         0x20
+#define PRNSTS_SPACE    (1u << 10)
+#define PRNSTS_DATA     (1u << 11)
+#define INT_WBUFRDY     0x10
+#define INT_RBUFRDY     0x20
+
+/* The request failed: an error, no data, no completion, lines free */
+static void assert_card_error(Card *card)
+{
+    g_assert_cmphex(qtest_readw(card->qts, SDHCI_BASE + R_ERRINTSTS), ==,
+                    ERR_DATA_CRC);
+    g_assert_cmphex(interrupts(card) & (INT_ERR | INT_TRSCMP), ==, INT_ERR);
+    g_assert_cmphex(present_state(card) &
+                    (PRNSTS_BUSY | PRNSTS_SPACE | PRNSTS_DATA), ==, 0);
+}
+
+static void fill_data_port(Card *card)
+{
+    for (int i = 0; i < BLOCK / 4; i++) {
+        qtest_writel(card->qts, SDHCI_BASE + R_BDATA, i);
+    }
+}
+
+static void test_pio_write_error(void)
+{
+    Card card;
+
+    card_start_drive(&card, SDHC_BYTES, FAILING_DRIVE("write_aio"));
+    single_start(&card, 24, BAD_SECTOR, 0);
+    fill_data_port(&card);
+    assert_card_error(&card);
+    command(&card, 12, 0, RSP_48_BUSY);
+    assert_usable(&card);
+    card_stop(&card);
+}
+
+/* CMD17 reads the card as a command, CMD18 while the data port is drained */
+static void test_pio_read_error(const void *opaque)
+{
+    const int cmd = (uintptr_t)opaque;
+    Card card;
+
+    card_start_drive(&card, SDHC_BYTES, FAILING_DRIVE("read_aio"));
+    single_start(&card, cmd, BAD_SECTOR, TRN_READ);
+    g_assert_cmphex(interrupts(&card) & INT_RBUFRDY, ==, 0);
+    assert_card_error(&card);
+    command(&card, 12, 0, RSP_48_BUSY);
+    assert_usable(&card);
+    card_stop(&card);
+}
+
+/* A failed read that had no data phase to report it */
+static void test_error_without_data(void)
+{
+    Card card;
+
+    card_start_drive(&card, SDHC_BYTES, FAILING_DRIVE("read_aio"));
+    command(&card, 17, BAD_SECTOR, RSP_48);
+    command(&card, 12, 0, RSP_48_BUSY);
+    assert_usable(&card);
+    card_stop(&card);
+}
+
+/* The host fails a request that is then aborted by @opaque's reset */
+static void test_aborted_error(const void *opaque)
+{
+    const uint8_t which = (uintptr_t)opaque;
+    g_autofree uint8_t *data = pattern(8 * BLOCK, 35);
+    Card card;
+
+    card_start_drive(&card, SDHC_BYTES,
+                     FAILING_DRIVE("write_aio") ",throttling.iops-total=1");
+    spend_budget_with(&card, data);
+    single_start(&card, 24, BAD_SECTOR, TRN_DMA);
+    qtest_writeb(card.qts, SDHCI_BASE + R_SWRST, which);
+    if (which == RESET_ALL) {
+        card_init(&card);
+    } else {
+        command(&card, 12, 0, RSP_48_BUSY);
+    }
+    assert_usable(&card);
+    card_stop(&card);
+}
+
+/* A CMD line reset does not lose the failure of an erase */
+static void test_reset_cmd_erase_error(void)
+{
+    g_autofree uint8_t *data = pattern(8 * BLOCK, 38);
+    Card card;
+
+    card_start_drive(&card, SDHC_BYTES,
+                     FAILING_DRIVE("write_aio") ",throttling.iops-total=1");
+    spend_budget_with(&card, data);
+    erase_start(&card, BAD_SECTOR, BAD_SECTOR + 7);
+    qtest_writeb(card.qts, SDHCI_BASE + R_SWRST, RESET_CMD);
+    wait_slow(&card, INT_ERR);
+    assert_card_error(&card);
+    assert_usable(&card);
+    card_stop(&card);
+}
+
+static void add_io_error_tests(void)
+{
+    qtest_add_func("/bcm2712-sdhci/io-error/reset-cmd-erase",
+                   test_reset_cmd_erase_error);
+    qtest_add_func("/bcm2712-sdhci/io-error/pio-write", test_pio_write_error);
+    qtest_add_data_func("/bcm2712-sdhci/io-error/pio-read-single",
+                        (void *)(uintptr_t)17, test_pio_read_error);
+    qtest_add_data_func("/bcm2712-sdhci/io-error/pio-read-multi",
+                        (void *)(uintptr_t)18, test_pio_read_error);
+    qtest_add_func("/bcm2712-sdhci/io-error/no-data",
+                   test_error_without_data);
+    qtest_add_data_func("/bcm2712-sdhci/io-error/aborted",
+                        (void *)(uintptr_t)RESET_DATA, test_aborted_error);
+}
+
+#define PRNSTS_WRITING  (1u << 8)
+#define PRNSTS_READING  (1u << 9)
+
+/* The lines of a single block SDMA transfer while the host still works */
+static void test_single_sdma_lines(const void *opaque)
+{
+    const bool read = (uintptr_t)opaque;
+    const uint32_t lines = PRNSTS_DATA_INHIBIT | PRNSTS_DAT_ACTIVE |
+                           (read ? PRNSTS_READING : PRNSTS_WRITING);
+    g_autofree uint8_t *data = pattern(8 * BLOCK, 36);
+    Card card;
+
+    slow_card_with_data(&card, data);
+    single_start(&card, read ? 17 : 24, 8, TRN_DMA | (read ? TRN_READ : 0));
+    g_assert_cmphex(present_state(&card) & PRNSTS_BUSY, ==, lines);
+    g_assert_cmphex(interrupts(&card) & INT_TRSCMP, ==, 0);
+    wait_slow(&card, INT_TRSCMP);
+    assert_lines_free(&card);
+    card_stop(&card);
+}
+
+static void add_single_sdma_tests(void)
+{
+    qtest_add_data_func("/bcm2712-sdhci/async/single-read-lines",
+                        (void *)1, test_single_sdma_lines);
+    qtest_add_data_func("/bcm2712-sdhci/async/single-write-lines",
+                        (void *)0, test_single_sdma_lines);
+}
+
+#define R_BLKGAP        0x2a
+#define BLKGAP_STOP     0x01
+#define BLKGAP_CONTINUE 0x02
+/* A block gap CONTINUE must not move data beside a transfer in flight */
+static void test_async_blkgap_continue(void)
+{
+    g_autofree uint8_t *data = NULL;
+    Card card;
+
+    card_start_drive(&card, SDHC_BYTES, SLOW_DRIVE);
+    spend_budget(&card);
+    data = start_pending_write(&card);
+    assert_pending(&card);
+    qtest_writeb(card.qts, SDHCI_BASE + R_BLKGAP, BLKGAP_STOP);
+    qtest_writeb(card.qts, SDHCI_BASE + R_BLKGAP, BLKGAP_CONTINUE);
+    g_assert_cmpuint(qtest_readw(card.qts, SDHCI_BASE + R_BLKCNT), ==,
+                     PENDING_BLOCKS);
+    assert_pending(&card);
+    wait_slow(&card, INT_TRSCMP);
+    assert_file(&card, PENDING_FIRST * BLOCK, data, PENDING_BLOCKS * BLOCK);
+    assert_usable(&card); /* the stop request is not left over */
+    card_stop(&card);
+}
+
+static void add_fence_tests(void)
+{
+    qtest_add_func("/bcm2712-sdhci/async/blkgap-continue",
+                   test_async_blkgap_continue);
+}
+
 static void add_async_tests(void)
 {
     qtest_add_func("/bcm2712-sdhci/async/pending", test_async_pending);
@@ -982,6 +1384,7 @@ static void add_async_tests(void)
     qtest_add_func("/bcm2712-sdhci/async/stop-migrate",
                    test_async_stop_and_migrate);
     qtest_add_func("/bcm2712-sdhci/async/eject", test_async_eject);
+    qtest_add_func("/bcm2712-sdhci/async/eject-read", test_async_eject_read);
     qtest_add_func("/bcm2712-sdhci/async/quit", test_async_quit);
     qtest_add_func("/bcm2712-sdhci/async/descriptor-loop",
                    test_async_descriptor_loop);
@@ -1010,5 +1413,9 @@ int main(int argc, char **argv)
     qtest_add_data_func("/bcm2712-sdhci/sdsc/erase", &sdsc, test_erase);
     add_dma_error_tests();
     add_async_tests();
+    add_line_reset_tests();
+    add_io_error_tests();
+    add_single_sdma_tests();
+    add_fence_tests();
     return g_test_run();
 }

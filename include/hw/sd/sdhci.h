@@ -120,6 +120,10 @@ struct SDHCIState {
     Coroutine *co;
     void (*co_job)(struct SDHCIState *s);
     bool co_abort;
+    /* The coroutine's command phase, and what line resets took from it */
+    bool cmd_in_flight;
+    bool cmd_dropped;
+    bool data_dropped;
     VMChangeStateEntry *vm_state;
 };
 typedef struct SDHCIState SDHCIState;

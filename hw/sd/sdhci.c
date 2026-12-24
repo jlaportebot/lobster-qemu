@@ -248,12 +248,18 @@ static void sdhci_raise_insertion_irq(void *opaque)
     }
 }
 
+static void sdhci_bus_quiesce(DeviceState *dev);
+
 static void sdhci_set_inserted(DeviceState *dev, bool level)
 {
     SDHCIState *s = (SDHCIState *)dev;
 
     trace_sdhci_set_inserted(level ? "insert" : "eject");
     qemu_set_irq(s->card_inserted, level);
+    if (!level) {
+        /* A card that goes, medium and all or not, takes its transfer along */
+        sdhci_bus_quiesce(dev);
+    }
     if ((s->norintsts & SDHC_NIS_REMOVE) && level) {
         /* Give target some time to notice card ejection */
         timer_mod(s->insert_timer,
@@ -304,6 +310,9 @@ static void coroutine_fn sdhci_co_entry(void *opaque)
     SDHCIState *s = opaque;
 
     s->co_job(s);
+    s->co_abort = false;
+    s->cmd_dropped = false;
+    s->data_dropped = false;
     s->co = NULL;
     aio_wait_kick();
 }
@@ -317,7 +326,6 @@ static void sdhci_run(SDHCIState *s, void (*job)(SDHCIState *))
     }
     assert(!s->co);
     s->co_job = job;
-    s->co_abort = false;
     s->co = qemu_coroutine_create(sdhci_co_entry, s);
     qemu_coroutine_enter(s->co);
 }
@@ -387,7 +395,19 @@ static void sdhci_bus_quiesce(DeviceState *dev)
 
     if (s->co && qemu_coroutine_self() != s->co) {
         sdhci_quiesce(s, true);
+        s->prnsts &= ~SDHC_CMD_INHIBIT;
         sdhci_card_error(s);
+    }
+}
+
+/*
+ * A failure of the host backend that nothing is left to report: an aborted
+ * request's, or that of a command which had no data phase.
+ */
+static void sdhci_drop_io_error(SDHCIState *s)
+{
+    if (s->async_dma) {
+        sdbus_take_io_error(&s->sdbus);
     }
 }
 
@@ -395,6 +415,7 @@ static void sdhci_bus_quiesce(DeviceState *dev)
 static bool sdhci_card_moved(SDHCIState *s)
 {
     if (s->co_abort) {
+        sdhci_drop_io_error(s);
         return false;
     }
     if (s->async_dma && sdbus_take_io_error(&s->sdbus)) {
@@ -464,29 +485,35 @@ static void sdhci_data_transfer(void *opaque);
 
 #define BLOCK_SIZE_MASK (4 * KiB - 1)
 
-static void sdhci_send_command(SDHCIState *s)
+/* The busy signal of an R1b response ends with transfer complete */
+static void sdhci_end_busy(SDHCIState *s)
 {
-    SDRequest request;
-    uint8_t response[16];
-    int rlen;
-    bool timeout = false;
-    bool failed = false;
-
-    s->errintsts = 0;
-    s->acmd12errsts = 0;
-    request.cmd = s->cmdreg >> 8;
-    request.arg = s->argument;
-
-    trace_sdhci_send_command(request.cmd, request.arg);
-    rlen = sdbus_do_command(&s->sdbus, &request, response);
-    if (s->co && qemu_coroutine_self() == s->co) {
-        if (s->co_abort) {
-            return;
-        }
-        s->prnsts &= ~(SDHC_CMD_INHIBIT | SDHC_DATA_INHIBIT);
-        /* An erase has no data phase that would report its failure */
-        failed = request.cmd == 38 && sdbus_take_io_error(&s->sdbus);
+    if (!(s->quirks & SDHCI_QUIRK_NO_BUSY_IRQ) &&
+        (s->norintstsen & SDHC_NISEN_TRSCMP) &&
+        (s->cmdreg & SDHC_CMD_RESPONSE) == SDHC_CMD_RSP_WITH_BUSY) {
+        s->norintsts |= SDHC_NIS_TRSCMP;
     }
+}
+
+/*
+ * A CMD line reset took the response; the busy phase is on the DAT lines and
+ * ends as it would have, with its error if it failed.
+ */
+static void sdhci_complete_dropped_command(SDHCIState *s, bool failed)
+{
+    if (failed) {
+        sdhci_card_error(s);
+    } else {
+        sdhci_end_busy(s);
+        sdhci_update_irq(s);
+    }
+}
+
+/* Show the response and completion; false if the card did not answer */
+static bool sdhci_complete_command(SDHCIState *s, const uint8_t *response,
+                                   int rlen, bool failed)
+{
+    bool timeout = false;
 
     if (s->cmdreg & SDHC_CMD_RESPONSE) {
         if (rlen == 4) {
@@ -510,10 +537,8 @@ static void sdhci_send_command(SDHCIState *s)
             }
         }
 
-        if (!failed && !(s->quirks & SDHCI_QUIRK_NO_BUSY_IRQ) &&
-            (s->norintstsen & SDHC_NISEN_TRSCMP) &&
-            (s->cmdreg & SDHC_CMD_RESPONSE) == SDHC_CMD_RSP_WITH_BUSY) {
-            s->norintsts |= SDHC_NIS_TRSCMP;
+        if (!failed) {
+            sdhci_end_busy(s);
         }
     }
 
@@ -525,8 +550,55 @@ static void sdhci_send_command(SDHCIState *s)
     if (failed) {
         sdhci_card_error(s);
     }
+    return !timeout;
+}
 
-    if (!timeout && (s->blksize & BLOCK_SIZE_MASK) &&
+/*
+ * The command phase of a coroutine is over.  False if nothing may follow;
+ * otherwise @failed says whether an erase failed.
+ */
+static bool sdhci_end_command_phase(SDHCIState *s, uint8_t cmd, bool *failed)
+{
+    s->cmd_in_flight = false;
+    if (s->co_abort) {
+        sdhci_drop_io_error(s);
+        return false;
+    }
+    s->prnsts &= ~(SDHC_CMD_INHIBIT | SDHC_DATA_INHIBIT |
+                   SDHC_DAT_LINE_ACTIVE | SDHC_DOING_READ);
+    /* An erase has no data phase that would report its failure */
+    *failed = cmd == 38 && sdbus_take_io_error(&s->sdbus) && !s->data_dropped;
+    return true;
+}
+
+static void sdhci_send_command(SDHCIState *s)
+{
+    SDRequest request;
+    uint8_t response[16];
+    int rlen;
+    bool answered = true;
+    bool failed = false;
+
+    s->errintsts = 0;
+    s->acmd12errsts = 0;
+    request.cmd = s->cmdreg >> 8;
+    request.arg = s->argument;
+
+    trace_sdhci_send_command(request.cmd, request.arg);
+    sdhci_drop_io_error(s);
+    rlen = sdbus_do_command(&s->sdbus, &request, response);
+    if (s->co && qemu_coroutine_self() == s->co &&
+        !sdhci_end_command_phase(s, request.cmd, &failed)) {
+        return;
+    }
+
+    if (!s->cmd_dropped) {
+        answered = sdhci_complete_command(s, response, rlen, failed);
+    } else if (rlen && !s->data_dropped) {
+        sdhci_complete_dropped_command(s, failed);
+    }
+
+    if (answered && !s->data_dropped && (s->blksize & BLOCK_SIZE_MASK) &&
         (s->cmdreg & SDHC_CMD_DATA_PRESENT)) {
         s->data_count = 0;
         sdhci_data_transfer(s);
@@ -539,6 +611,7 @@ static void sdhci_before_command(SDHCIState *s, uint8_t cmd)
     if (s->co) {
         sdhci_quiesce(s, cmd == 12);
         if (cmd == 12) {
+            s->prnsts &= ~SDHC_CMD_INHIBIT;
             sdhci_stop_data(s);
         }
     }
@@ -551,6 +624,11 @@ static void sdhci_issue_command(SDHCIState *s)
     /* CMD17 reads the card and CMD38 erases it while being processed */
     if (s->async_dma && (cmd == 17 || cmd == 38)) {
         s->prnsts |= SDHC_CMD_INHIBIT | SDHC_DATA_INHIBIT;
+        if (cmd == 17 && (s->cmdreg & SDHC_CMD_DATA_PRESENT)) {
+            /* The host read behind the command is its data phase too */
+            s->prnsts |= SDHC_DAT_LINE_ACTIVE | SDHC_DOING_READ;
+        }
+        s->cmd_in_flight = true;
         sdhci_run(s, sdhci_send_command);
     } else {
         sdhci_send_command(s);
@@ -599,7 +677,9 @@ static void sdhci_read_block_from_card(SDHCIState *s)
 
     if (!FIELD_EX32(s->hostctl2, SDHC_HOSTCTL2, EXECUTE_TUNING)) {
         /* Device is not in tuning */
-        sdbus_read_data(&s->sdbus, s->fifo_buffer, blk_size);
+        if (!sdhci_card_read(s, s->fifo_buffer, blk_size)) {
+            return;
+        }
     }
 
     if (FIELD_EX32(s->hostctl2, SDHC_HOSTCTL2, EXECUTE_TUNING)) {
@@ -701,7 +781,9 @@ static void sdhci_write_block_to_card(SDHCIState *s)
         }
     }
 
-    sdbus_write_data(&s->sdbus, s->fifo_buffer, s->blksize & BLOCK_SIZE_MASK);
+    if (!sdhci_card_write(s, s->fifo_buffer, s->blksize & BLOCK_SIZE_MASK)) {
+        return;
+    }
 
     /* Next data can be written through BUFFER DATORT register */
     s->prnsts |= SDHC_SPACE_AVAILABLE;
@@ -968,6 +1050,9 @@ static void sdhci_sdma_transfer_single_block(SDHCIState *s)
     uint32_t datacnt = s->blksize & BLOCK_SIZE_MASK;
     MemTxResult res;
 
+    s->prnsts |= SDHC_DATA_INHIBIT | SDHC_DAT_LINE_ACTIVE |
+                 (s->trnmod & SDHC_TRNS_READ ? SDHC_DOING_READ
+                                             : SDHC_DOING_WRITE);
     if (s->trnmod & SDHC_TRNS_READ) {
         if (!sdhci_card_read(s, s->fifo_buffer, datacnt)) {
             return;
@@ -1454,7 +1539,15 @@ static inline void sdhci_blkgap_write(SDHCIState *s, uint8_t value)
     }
     s->blkgap = value & SDHC_STOP_AT_GAP_REQ;
 
-    if ((value & SDHC_CONTINUE_REQ) && s->stopped_state &&
+    if ((value & SDHC_CONTINUE_REQ) && s->co) {
+        /*
+         * The transfer in flight has not stopped: only the request goes.
+         * PIO would move data beside it.
+         */
+        if (!(s->blkgap & SDHC_STOP_AT_GAP_REQ)) {
+            s->stopped_state = sdhc_not_stopped;
+        }
+    } else if ((value & SDHC_CONTINUE_REQ) && s->stopped_state &&
             (s->blkgap & SDHC_STOP_AT_GAP_REQ) == 0) {
         if (s->stopped_state == sdhc_gap_read) {
             s->prnsts |= SDHC_DAT_LINE_ACTIVE | SDHC_DOING_READ;
@@ -1473,6 +1566,37 @@ static inline void sdhci_blkgap_write(SDHCIState *s, uint8_t value)
     }
 }
 
+/*
+ * A CMD line reset takes the response of a command in flight, not the data it
+ * asked for.  Without a data phase there is nothing left of the command.
+ */
+static void sdhci_reset_cmd_line(SDHCIState *s)
+{
+    if (s->co && s->cmd_in_flight) {
+        s->cmd_dropped = true;
+        if (!(s->cmdreg & SDHC_CMD_DATA_PRESENT)) {
+            sdhci_quiesce(s, false);
+        }
+    }
+    s->prnsts &= ~SDHC_CMD_INHIBIT;
+    s->norintsts &= ~SDHC_NIS_CMDCMP;
+}
+
+/*
+ * A DAT line reset drops the data phase.  A command still in flight is let
+ * through first, so that it completes and frees the CMD line.
+ */
+static void sdhci_drop_data(SDHCIState *s)
+{
+    if (s->co && s->cmd_in_flight) {
+        s->data_dropped = true;
+        sdhci_quiesce(s, false);
+    } else {
+        sdhci_quiesce(s, true);
+    }
+    timer_del(s->transfer_timer);
+}
+
 static inline void sdhci_reset_write(SDHCIState *s, uint8_t value)
 {
     switch (value) {
@@ -1480,17 +1604,11 @@ static inline void sdhci_reset_write(SDHCIState *s, uint8_t value)
         sdhci_reset(s);
         break;
     case SDHC_RESET_CMD:
-        if (s->co && s->co_job == sdhci_send_command) {
-            sdhci_quiesce(s, true);
-            s->prnsts &= ~SDHC_DATA_INHIBIT;
-        }
-        s->prnsts &= ~SDHC_CMD_INHIBIT;
-        s->norintsts &= ~SDHC_NIS_CMDCMP;
+        sdhci_reset_cmd_line(s);
         break;
     case SDHC_RESET_DATA:
         if (s->async_dma) {
-            sdhci_quiesce(s, true);
-            timer_del(s->transfer_timer);
+            sdhci_drop_data(s);
         }
         s->data_count = 0;
         s->prnsts &= ~(SDHC_SPACE_AVAILABLE | SDHC_DATA_AVAILABLE |
