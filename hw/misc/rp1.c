@@ -300,11 +300,36 @@ static bool rp1_init_express(PCIDevice *d, Error **errp)
     return true;
 }
 
+static bool rp1_init_caps(RP1State *s, Error **errp)
+{
+    PCIDevice *d = PCI_DEVICE(s);
+    int pm;
+
+    /* each capability goes to the head of the list: the last one first */
+    if (msix_init(d, RP1_NUM_IRQS, &s->bar0, 0, 0, &s->bar0, 0,
+                  MSIX_PBA_OFFSET, MSIX_CAP_OFFSET, errp) < 0 ||
+        !rp1_init_express(d, errp)) {
+        return false;
+    }
+    pm = pci_add_capability(d, PCI_CAP_ID_PM, PM_CAP_OFFSET, PCI_PM_SIZEOF,
+                            errp);
+    if (pm < 0) {
+        return false;
+    }
+    pci_set_word(d->config + pm + PCI_PM_PMC, 0xdbc3);
+    pci_set_word(d->config + pm + PCI_PM_CTRL, 0x0008);
+    pci_set_word(d->wmask + pm + PCI_PM_CTRL, PCI_PM_CTRL_STATE_MASK |
+                 PCI_PM_CTRL_PME_ENABLE);
+    if (pcie_aer_init(d, PCI_ERR_VER, 0x100, PCI_ERR_SIZEOF, errp) < 0) {
+        return false;
+    }
+    return true;
+}
+
 static void rp1_realize(PCIDevice *d, Error **errp)
 {
     RP1State *s = RP1(d);
     Error *err = NULL;
-    int pm;
 
     pci_set_word(d->config + PCI_SUBSYSTEM_VENDOR_ID, 0);
     pci_set_word(d->config + PCI_SUBSYSTEM_ID, 0);
@@ -315,22 +340,7 @@ static void rp1_realize(PCIDevice *d, Error **errp)
         error_propagate(errp, err);
         return;
     }
-    /* each capability goes to the head of the list: the last one first */
-    if (msix_init(d, RP1_NUM_IRQS, &s->bar0, 0, 0, &s->bar0, 0,
-                  MSIX_PBA_OFFSET, MSIX_CAP_OFFSET, errp) < 0 ||
-        !rp1_init_express(d, errp)) {
-        return;
-    }
-    pm = pci_add_capability(d, PCI_CAP_ID_PM, PM_CAP_OFFSET, PCI_PM_SIZEOF,
-                            errp);
-    if (pm < 0) {
-        return;
-    }
-    pci_set_word(d->config + pm + PCI_PM_PMC, 0xdbc3);
-    pci_set_word(d->config + pm + PCI_PM_CTRL, 0x0008);
-    pci_set_word(d->wmask + pm + PCI_PM_CTRL, PCI_PM_CTRL_STATE_MASK |
-                 PCI_PM_CTRL_PME_ENABLE);
-    if (pcie_aer_init(d, PCI_ERR_VER, 0x100, PCI_ERR_SIZEOF, errp) < 0) {
+    if (!rp1_init_caps(s, errp)) {
         return;
     }
     for (int i = 0; i < RP1_NUM_IRQS; i++) {
