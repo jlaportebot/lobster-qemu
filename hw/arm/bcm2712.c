@@ -17,6 +17,8 @@
 #include "hw/misc/bcm2712_iommu.h"
 #include "hw/misc/bcm2712_avs.h"
 #include "hw/misc/bcm2712_rescal.h"
+#include "hw/misc/bcm2712_reset.h"
+#include "hw/pci-host/bcm2712_pcie.h"
 #include "hw/irq.h"
 #include "hw/intc/arm_gic.h"
 #include "hw/arm/bcm2712_peripherals.h"
@@ -284,6 +286,68 @@ static bool bcm2712_realize_axi_blocks(BCM2712State *s, Error **errp)
     return true;
 }
 
+/* reset-controller@1504318 and the PCIe root complexes it resets */
+#define BCM2712_RESET_BASE 0x1001504318ULL
+typedef struct BCM2712PCIeConfig {
+    const char *name;
+    const char *bus_name;
+    hwaddr base;
+    int intx_spi;       /* of INTA; the other pins follow */
+    int reset_line;     /* its "bridge" reset */
+} BCM2712PCIeConfig;
+
+static const BCM2712PCIeConfig bcm2712_pcie_config[] = {
+    { "pcie1", "pcie.1", 0x1000110000ULL, 0xdb, 43 },
+    { "pcie2", "pcie.2", 0x1000120000ULL, 0xe5, 44 },
+};
+
+static bool bcm2712_realize_pcie(BCM2712State *s, DeviceState *reset,
+                                 const BCM2712PCIeConfig *config,
+                                 Error **errp)
+{
+    DeviceState *dev = qdev_new(TYPE_BCM2712_PCIE);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+    object_property_add_child(OBJECT(s), config->name, OBJECT(dev));
+    qdev_prop_set_string(dev, "bus-name", config->bus_name);
+    if (!sysbus_realize_and_unref(sbd, errp)) {
+        return false;
+    }
+    sysbus_mmio_map(sbd, 0, config->base);
+    for (int i = 0; i < PCI_NUM_PINS; i++) {
+        sysbus_connect_irq(sbd, i, qdev_get_gpio_in(DEVICE(&s->gic),
+                                                    config->intx_spi + i));
+    }
+    qdev_connect_gpio_out(reset, config->reset_line,
+                          qdev_get_gpio_in_named(dev, "bridge-reset", 0));
+    return true;
+}
+
+/*
+ * The PCIe side of the board.  LobsterOS has its own, flat RP1 and no PCIe,
+ * so this is for stock kernels only.
+ */
+static bool bcm2712_realize_pcie_blocks(BCM2712State *s, Error **errp)
+{
+    BCM2712PeripheralState *ps = &s->peripherals;
+    DeviceState *reset = qdev_new(TYPE_BCM2712_RESET);
+
+    object_property_add_child(OBJECT(s), "reset-controller", OBJECT(reset));
+    if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(reset), errp)) {
+        return false;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(reset), 0, BCM2712_RESET_BASE);
+    for (int i = 0; i < ARRAY_SIZE(bcm2712_pcie_config); i++) {
+        if (!bcm2712_realize_pcie(s, reset, &bcm2712_pcie_config[i], errp)) {
+            return false;
+        }
+    }
+    /* the invented flat RP1 goes away */
+    memory_region_set_enabled(
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ps->rp1), 0), false);
+    return true;
+}
+
 static void bcm2712_init(Object *obj)
 {
     BCM2712State *s = BCM2712(obj);
@@ -525,6 +589,10 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
                        qdev_get_gpio_in(gicdev, GIC_SPI_INTERRUPT_I2C));
     sysbus_connect_irq(SYS_BUS_DEVICE(&ps_base->spi[0]), 0,
                        qdev_get_gpio_in(gicdev, GIC_SPI_INTERRUPT_SPI));
+
+    if (!s->lobster_compat && !bcm2712_realize_pcie_blocks(s, errp)) {
+        return;
+    }
 
     /* EMMC2: its SPI is the Wi-Fi SDIO controller's in the device tree */
     if (s->lobster_compat) {

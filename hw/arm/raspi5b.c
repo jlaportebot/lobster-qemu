@@ -679,6 +679,9 @@ static void raspi5b_machine_class_init(ObjectClass *oc, void *data)
     MachineClass *mc = MACHINE_CLASS(oc);
     RaspiBaseMachineClass *rmc = RASPI_BASE_MACHINE_CLASS(oc);
 
+    /* the PCIe windows of Pi 5 device trees start at PCI address 0 */
+    mc->pci_allow_0_address = true;
+
     /* class_data carries the board revision; it selects the RAM size. */
     rmc->board_rev = GPOINTER_TO_UINT(data);
     raspi_machine_class_common_init(mc, rmc->board_rev);
