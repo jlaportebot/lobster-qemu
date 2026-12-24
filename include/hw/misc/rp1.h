@@ -13,10 +13,12 @@
 #include "hw/sysbus.h"
 #include "hw/pci/pci_device.h"
 #include "hw/char/pl011.h"
+#include "hw/net/cadence_gem.h"
 #include "qom/object.h"
 
 /* Interrupt sources, which are also the MSI-X vectors */
 #define RP1_INT_IO_BANK0    0
+#define RP1_INT_ETH         6
 #define RP1_INT_UART0       25
 #define RP1_INT_DMA         40
 #define RP1_INT_UART1       42
@@ -71,6 +73,7 @@ struct RP1GPIOState {
     MemoryRegion iomem;
     qemu_irq irq[RP1_GPIO_BANKS];
     qemu_irq out[RP1_GPIO_PINS];    /* the level of a driven pin */
+    qemu_irq low[RP1_GPIO_PINS];    /* set while a pin is driven low */
 
     uint32_t ctrl[RP1_GPIO_PINS];
     uint32_t pad[RP1_GPIO_PINS];
@@ -146,6 +149,7 @@ struct RP1State {
     RP1DMAState dma;
     RP1ADCState adc;
     PL011State uart[RP1_NUM_UARTS];
+    CadenceGEMState eth;
 
     uint32_t msix_cfg[RP1_NUM_IRQS];
     uint64_t level;                 /* interrupt inputs */

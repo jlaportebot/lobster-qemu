@@ -258,7 +258,7 @@ qtests_aarch64 = \
                                               'bcm2712-pcie-test', 'bcm2712-mip-test',
                                               'rp1-test', 'rp1-clocks-test',
                                               'rp1-gpio-test', 'rp1-mbox-test',
-                                              'rp1-periph-test'] : []) +  \
+                                              'rp1-periph-test', 'rp1-gem-test'] : []) +  \
   (config_all_accel.has_key('CONFIG_TCG') and                                            \
    config_all_devices.has_key('CONFIG_TPM_TIS_I2C') ? ['tpm-tis-i2c-test'] : []) + \
   (config_all_devices.has_key('CONFIG_ASPEED_SOC') ? qtests_aspeed64 : []) + \

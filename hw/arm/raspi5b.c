@@ -7,6 +7,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/net/cadence_gem.h"
 #include "qemu/units.h"
 #include "qemu/cutils.h"
 #include "qapi/error.h"
@@ -257,6 +258,26 @@ static void raspi5_set_board_revision(const struct arm_boot_info *info,
     qemu_fdt_setprop_cell(fdt, "/system", "linux,revision", info->board_id);
 }
 
+/*
+ * The firmware puts the board's MAC address into the tree; the driver takes
+ * it from there, so it must be the one of the network backend.
+ */
+static void raspi5_set_mac_address(void *fdt)
+{
+    Object *eth = object_resolve_path_type("", TYPE_CADENCE_GEM, NULL);
+    int alias_len, node;
+    const char *path = fdt_getprop(fdt, fdt_path_offset(fdt, "/aliases"),
+                                   "ethernet0", &alias_len);
+    MACAddr mac;
+
+    node = path ? fdt_path_offset(fdt, path) : -1;
+    if (!eth || node < 0) {
+        return;
+    }
+    mac = CADENCE_GEM(eth)->conf.macaddr;
+    fdt_setprop(fdt, node, "local-mac-address", mac.a, sizeof(mac.a));
+}
+
 static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
 {
     const RaspiBaseMachineState *base =
@@ -271,6 +292,7 @@ static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
         raspi5_add_high_memory(info, fdt);
         raspi5_set_dma_coherent(fdt);
         raspi5_set_board_revision(info, fdt);
+        raspi5_set_mac_address(fdt);
         return;
     }
 

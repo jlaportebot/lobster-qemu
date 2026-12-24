@@ -145,6 +145,7 @@ static void rp1_gpio_update(RP1GPIOState *s)
             s->input ^= bit;
         }
         qemu_set_irq(s->out[pin], rp1_gpio_driving(s, pin) && pad);
+        qemu_set_irq(s->low[pin], rp1_gpio_driving(s, pin) && !pad);
     }
     for (int bank = 0; bank < RP1_GPIO_BANKS; bank++) {
         qemu_set_irq(s->irq[bank],
@@ -356,6 +357,8 @@ static void rp1_gpio_init(Object *obj)
     }
     qdev_init_gpio_in_named(DEVICE(obj), rp1_gpio_set, "in", RP1_GPIO_PINS);
     qdev_init_gpio_out_named(DEVICE(obj), s->out, "out", RP1_GPIO_PINS);
+    qdev_init_gpio_out_named(DEVICE(obj), s->low, "driven-low",
+                             RP1_GPIO_PINS);
 }
 
 static const VMStateDescription vmstate_rp1_gpio = {

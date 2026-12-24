@@ -7,6 +7,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "net/net.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/units.h"
@@ -39,8 +40,13 @@
 #define UART_BASE               0x030000
 #define ADC_BASE                0x0c8000
 #define GPIO_BASE               0x0d0000
+#define ETH_BASE                0x100000
 #define PCIE_APBS_BASE          0x108000
 #define DMA_BASE                0x188000
+
+/* GPIO 32 resets the PHY; the 1588 timer runs from a 50 MHz clock */
+#define ETH_PHY_RESET_PIN       32
+#define ETH_TSU_HZ              50000000
 
 #define CHIP_ID_C0              0x20001927
 #define PLATFORM_ASIC           2
@@ -225,6 +231,55 @@ static bool rp1_add_child(RP1State *s, SysBusDevice *child, hwaddr base,
     return true;
 }
 
+/*
+ * The Ethernet MAC with the design configuration of the chip, its PHY, and
+ * the PHY's reset pin on GPIO 32.  Its DMA is the chip's: it needs bus
+ * mastering and goes through the root complex's inbound windows.
+ */
+static bool rp1_realize_eth(RP1State *s, Error **errp)
+{
+    DeviceState *eth = DEVICE(&s->eth);
+
+    PCIDevice *d = PCI_DEVICE(s);
+
+    object_property_set_link(OBJECT(eth), "dma",
+                             OBJECT(&d->bus_master_container_region),
+                             &error_abort);
+    qemu_configure_nic_device(eth, true, NULL);
+    if (!rp1_add_child(s, SYS_BUS_DEVICE(eth), ETH_BASE, RP1_INT_ETH, errp)) {
+        return false;
+    }
+    qdev_connect_gpio_out_named(DEVICE(&s->gpio), "driven-low",
+                                ETH_PHY_RESET_PIN,
+                                qdev_get_gpio_in_named(eth, "phy-reset", 0));
+    return true;
+}
+
+static void rp1_init_eth(RP1State *s)
+{
+    DeviceState *eth;
+
+    object_initialize_child(OBJECT(s), "eth", &s->eth, TYPE_CADENCE_GEM);
+    eth = DEVICE(&s->eth);
+    qdev_prop_set_uint32(eth, "revision", 0x00070109);
+    qdev_prop_set_uint8(eth, "phy-addr", 1);
+    qdev_prop_set_uint32(eth, "phy-id", BCM54213PE_ID);
+    qdev_prop_set_uint8(eth, "num-type1-screeners", 0);
+    qdev_prop_set_uint8(eth, "num-type2-screeners", 0);
+    /* as read from the chip, but without large send offload (bit 27) */
+    qdev_prop_set_uint32(eth, "dcfg1", 0x08508513);
+    qdev_prop_set_uint32(eth, "dcfg2", 0x6eb13fff);
+    qdev_prop_set_uint32(eth, "dcfg5", 0x502e5b45);
+    qdev_prop_set_uint32(eth, "dcfg6", 0x00820000);
+    qdev_prop_set_uint32(eth, "dcfg10", 0x24444444);
+    qdev_prop_set_uint32(eth, "tsu-clk-frequency", ETH_TSU_HZ);
+    qdev_prop_set_bit(eth, "irq-clear-on-write", true);
+    qdev_prop_set_bit(eth, "queue-pointer-readback", true);
+    qdev_prop_set_bit(eth, "rx-descriptor-retry", true);
+    qdev_prop_set_bit(eth, "checksum-offload", true);
+    qdev_prop_set_bit(eth, "tx-length-14bit", true);
+}
+
 static bool rp1_realize_children(RP1State *s, Error **errp)
 {
     s->mbox.sram = &s->sram;
@@ -252,7 +307,7 @@ static bool rp1_realize_children(RP1State *s, Error **errp)
             return false;
         }
     }
-    return true;
+    return rp1_realize_eth(s, errp);
 }
 
 static void rp1_init_bars(RP1State *s, Error **errp)
@@ -368,6 +423,7 @@ static void rp1_reset(DeviceState *dev)
     device_cold_reset(DEVICE(&s->mbox));
     device_cold_reset(DEVICE(&s->dma));
     device_cold_reset(DEVICE(&s->adc));
+    device_cold_reset(DEVICE(&s->eth));
     for (int i = 0; i < RP1_NUM_UARTS; i++) {
         device_cold_reset(DEVICE(&s->uart[i]));
     }
@@ -389,6 +445,7 @@ static void rp1_init(Object *obj)
     for (int i = 0; i < RP1_NUM_UARTS; i++) {
         object_initialize_child(obj, "uart[*]", &s->uart[i], TYPE_PL011);
     }
+    rp1_init_eth(s);
     PCI_DEVICE(obj)->cap_present |= QEMU_PCI_CAP_EXPRESS;
 }
 

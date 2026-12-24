@@ -62,9 +62,27 @@ and does nothing when used.
    * - PIO
      - not modelled
      - the firmware reports no PIO support, so its driver does not bind
-   * - Ethernet, USB
+   * - Ethernet (Cadence GEM and BCM54213PE PHY)
+     - functional
+     - see below
+   * - USB
      - not modelled
-     - their drivers fail to probe
+     - its driver fails to probe
    * - All other peripherals (I2C, SPI, PWM, I2S, camera, display, video)
      - not modelled
      - read as zero; ``-d unimp`` logs the accesses
+
+Ethernet
+^^^^^^^^
+
+``eth0`` is a network card like any other: ``-nic user``, ``-nic tap`` and so
+on configure it, and its MAC address is put into the device tree as the
+firmware does on the board. ``set_link`` on the netdev takes the link away. The
+PHY always finds a partner offering 1000 Mbit/s full duplex; speed is not
+limited to it.
+
+Transmit and receive checksum offload, jumbo frames and the 1588 timer with
+packet timestamps work. Differences from the chip: large send offload is not
+offered (``ethtool -k`` shows TSO off), there is no pause or
+Energy-Efficient-Ethernet signalling, and the PHY's LEDs and power saving
+registers only keep what is written to them.
