@@ -911,6 +911,13 @@ F: hw/*/bcm283*
 F: include/hw/arm/rasp*
 F: include/hw/*/bcm283*
 F: docs/system/arm/raspi.rst
+F: docs/system/arm/raspi5b.rst
+F: hw/*/bcm2712*
+F: hw/*/rp1*
+F: include/hw/*/bcm2712*
+F: include/hw/misc/rp1.h
+F: tests/qtest/bcm2712-*
+F: tests/qtest/rp1-*
 F: tests/functional/test_arm_raspi2.py
 F: tests/functional/test_aarch64_raspi3.py
 F: tests/functional/test_aarch64_raspi4.py
