@@ -498,6 +498,18 @@ static void bcm2712_root_port_ext_caps(PCIDevice *d)
                               secondary, ARRAY_SIZE(secondary));
 }
 
+/*
+ * The class code and the link capabilities are read-only through config space,
+ * but the chip's vendor registers change them: a reset restores them and
+ * loading a snapshot must not require the values the destination started with.
+ */
+static void bcm2712_root_port_defaults(PCIDevice *d)
+{
+    pci_set_byte(d->config + PCI_CLASS_PROG, 0);
+    pci_set_word(d->config + PCI_CLASS_DEVICE, PCI_CLASS_BRIDGE_PCI);
+    pci_set_long(d->config + RP_EXP_CAP + PCI_EXP_LNKCAP, RP_LNKCAP);
+}
+
 static bool bcm2712_root_port_express(PCIDevice *d, Error **errp)
 {
     uint8_t *exp = d->config + RP_EXP_CAP;
@@ -508,7 +520,7 @@ static bool bcm2712_root_port_express(PCIDevice *d, Error **errp)
     pcie_cap_deverr_init(d);
     pcie_cap_root_init(d);
     pci_set_long(exp + PCI_EXP_DEVCAP, RP_DEVCAP);
-    pci_set_long(exp + PCI_EXP_LNKCAP, RP_LNKCAP);
+    pci_set_long(d->cmask + RP_EXP_CAP + PCI_EXP_LNKCAP, 0);
     pci_set_word(exp + PCI_EXP_LNKSTA, RP_LNKSTA);
     pci_set_long(exp + PCI_EXP_DEVCAP2, RP_DEVCAP2);
     pci_set_long(exp + PCI_EXP_LNKCAP2, RP_LNKCAP2);
@@ -531,6 +543,8 @@ static void bcm2712_root_port_realize(PCIDevice *d, Error **errp)
     pci_set_byte(d->config + PCI_IO_LIMIT, 0);
     pci_set_word(d->config + PCI_STATUS, 0);
 
+    pci_set_byte(d->cmask + PCI_CLASS_PROG, 0);
+    pci_set_word(d->cmask + PCI_CLASS_DEVICE, 0);
     /* each capability goes to the head of the list: the last one first */
     if (!bcm2712_root_port_express(d, errp)) {
         return;
@@ -549,6 +563,7 @@ static void bcm2712_root_port_realize(PCIDevice *d, Error **errp)
     }
     pcie_aer_root_init(d);
     bcm2712_root_port_ext_caps(d);
+    bcm2712_root_port_defaults(d);
 }
 
 static void bcm2712_root_port_write_config(PCIDevice *d, uint32_t address,
@@ -571,6 +586,7 @@ static void bcm2712_root_port_reset(DeviceState *dev)
     pcie_aer_root_reset(d);
     pci_bridge_reset(dev);
     pci_bridge_disable_base_limit(d);
+    bcm2712_root_port_defaults(d);
     /* these read as zero on the chip */
     pci_set_byte(d->config + PCI_IO_BASE, 0);
     pci_set_word(d->config + PCI_SEC_STATUS, 0);
