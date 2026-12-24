@@ -4,8 +4,8 @@
  * drivers/firmware/rp1-fw.c use them
  *
  * A request lies in the last 256 bytes of the SRAM; ringing doorbell 0 has it
- * answered at once.  The firmware reports its version and that it serves PIO,
- * which lets the PIO driver probe; every PIO operation is refused.
+ * answered at once.  The firmware reports its version and no features: PIO is
+ * not modelled, so it must not offer it.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -29,10 +29,6 @@
 
 #define GET_FIRMWARE_VERSION 0x0001
 #define GET_FEATURE          0x0002
-#define FOURCC_PIO           0x50494f20 /* "PIO " */
-#define PIO_OP_BASE          0x0100
-/* too few for the interrupt operations, so the driver asks for none */
-#define PIO_OP_COUNT         1
 #define VERSION_WORDS        5
 #define VERSION_MARK         0x51454d55 /* "QEMU" */
 
@@ -42,8 +38,7 @@ static void rp1_mbox_update_irq(RP1MboxState *s)
 }
 
 /* The reply: its length or a negative error, then the data */
-static int rp1_firmware_request(uint32_t op, const uint32_t *data,
-                                uint32_t *reply)
+static int rp1_firmware_request(uint32_t op, uint32_t *reply)
 {
     switch (op) {
     case GET_FIRMWARE_VERSION:
@@ -51,13 +46,9 @@ static int rp1_firmware_request(uint32_t op, const uint32_t *data,
         reply[0] = cpu_to_le32(VERSION_MARK);
         return VERSION_WORDS * 4;
     case GET_FEATURE:
-        if (le32_to_cpu(data[0]) == FOURCC_PIO) {
-            reply[0] = cpu_to_le32(PIO_OP_BASE);
-            reply[1] = cpu_to_le32(PIO_OP_COUNT);
-        } else {
-            reply[0] = 0;
-            reply[1] = 0;
-        }
+        /* operation base and count: none */
+        reply[0] = 0;
+        reply[1] = 0;
         return 8;
     default:
         qemu_log_mask(LOG_UNIMP, "rp1-mbox: firmware operation 0x%x\n", op);
@@ -70,8 +61,7 @@ static void rp1_mbox_serve(RP1MboxState *s)
     uint32_t *shmem = (uint32_t *)((uint8_t *)memory_region_get_ram_ptr(s->sram)
                                    + SHMEM_OFFSET);
     uint32_t reply[VERSION_WORDS];
-    int ret = rp1_firmware_request(le32_to_cpu(shmem[0]) >> 16, shmem + 1,
-                                   reply);
+    int ret = rp1_firmware_request(le32_to_cpu(shmem[0]) >> 16, reply);
 
     if (ret > 0) {
         memcpy(shmem + 1, reply, ret);

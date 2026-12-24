@@ -61,7 +61,7 @@ and does nothing when used.
      - fixed temperature, zero on the other inputs
    * - PIO
      - not modelled
-     - the firmware offers no interrupt operations, so its driver does not bind
+     - the firmware reports no PIO support, so its driver does not bind
    * - Ethernet, USB
      - not modelled
      - their drivers fail to probe
