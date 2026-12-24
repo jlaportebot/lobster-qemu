@@ -44,22 +44,6 @@ kill_hard() { # <pid>
     wait "$1" 2>/dev/null
 }
 
-# A start that hangs before it prints anything is often the Windows loader:
-# start it again under gdb, which reports the loader's status, and list the
-# imports.  SMOKE_GDB's directory also holds ntldd.
-dump_start() { # <command...>
-    [ -n "$EXE" ] && [ -n "${SMOKE_GDB:-}" ] || return 0
-    echo "--- the same command under gdb"
-    timeout 60 "$SMOKE_GDB" -batch -ex run -ex "info sharedlibrary" \
-        -ex "thread apply all bt" --args "$@" 2>&1 | tail -80
-    kill_hard 0
-    echo "--- imports not found, or found outside the package and Windows"
-    timeout 60 "$(dirname "$SMOKE_GDB")/ntldd.exe" -R "$1" 2>&1 |
-        grep -viE 'windows.system32|api-ms-|ext-ms-' | sort -u | head -60
-    echo "--- package"
-    ls "$BINDIR"
-}
-
 # Run a command that must finish by itself; 124 and a dump if it does not.
 limited() { # <command...>
     "$@" > cmd.stdout 2> cmd.stderr &
@@ -72,7 +56,6 @@ limited() { # <command...>
         echo "FAIL: still running after ${CMD_TIMEOUT}s: $*"
         dump_process "$pid"
         kill_hard "$pid"
-        dump_start "$@"
         cat cmd.stdout cmd.stderr
         return 124
     fi
@@ -80,10 +63,7 @@ limited() { # <command...>
     local status=$?
     cat cmd.stdout
     cat cmd.stderr >&2
-    if [ $status -ne 0 ]; then
-        echo "exit status $status: $*" >&2
-        dump_start "$@" >&2
-    fi
+    [ $status -eq 0 ] || echo "exit status $status: $*" >&2
     return $status
 }
 

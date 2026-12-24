@@ -486,6 +486,30 @@ static void sdhci_data_transfer(void *opaque);
 #define BLOCK_SIZE_MASK (4 * KiB - 1)
 
 /* Show the response and completion; false if the card did not answer */
+/* The busy signal of an R1b response ends with transfer complete */
+static void sdhci_end_busy(SDHCIState *s)
+{
+    if (!(s->quirks & SDHCI_QUIRK_NO_BUSY_IRQ) &&
+        (s->norintstsen & SDHC_NISEN_TRSCMP) &&
+        (s->cmdreg & SDHC_CMD_RESPONSE) == SDHC_CMD_RSP_WITH_BUSY) {
+        s->norintsts |= SDHC_NIS_TRSCMP;
+    }
+}
+
+/*
+ * A CMD line reset took the response; the busy phase is on the DAT lines and
+ * ends as it would have, with its error if it failed.
+ */
+static void sdhci_complete_dropped_command(SDHCIState *s, bool failed)
+{
+    if (failed) {
+        sdhci_card_error(s);
+    } else {
+        sdhci_end_busy(s);
+        sdhci_update_irq(s);
+    }
+}
+
 static bool sdhci_complete_command(SDHCIState *s, const uint8_t *response,
                                    int rlen, bool failed)
 {
@@ -513,10 +537,8 @@ static bool sdhci_complete_command(SDHCIState *s, const uint8_t *response,
             }
         }
 
-        if (!failed && !(s->quirks & SDHCI_QUIRK_NO_BUSY_IRQ) &&
-            (s->norintstsen & SDHC_NISEN_TRSCMP) &&
-            (s->cmdreg & SDHC_CMD_RESPONSE) == SDHC_CMD_RSP_WITH_BUSY) {
-            s->norintsts |= SDHC_NIS_TRSCMP;
+        if (!failed) {
+            sdhci_end_busy(s);
         }
     }
 
@@ -572,6 +594,8 @@ static void sdhci_send_command(SDHCIState *s)
 
     if (!s->cmd_dropped) {
         answered = sdhci_complete_command(s, response, rlen, failed);
+    } else if (rlen && !s->data_dropped) {
+        sdhci_complete_dropped_command(s, failed);
     }
 
     if (answered && !s->data_dropped && (s->blksize & BLOCK_SIZE_MASK) &&
@@ -1516,9 +1540,13 @@ static inline void sdhci_blkgap_write(SDHCIState *s, uint8_t value)
     s->blkgap = value & SDHC_STOP_AT_GAP_REQ;
 
     if ((value & SDHC_CONTINUE_REQ) && s->co) {
-        /* PIO would move data beside the transfer in flight */
-        qemu_log_mask(LOG_GUEST_ERROR, "SDHCI: CONTINUE request ignored "
-                      "while a transfer is in flight\n");
+        /*
+         * The transfer in flight has not stopped: only the request goes.
+         * PIO would move data beside it.
+         */
+        if (!(s->blkgap & SDHC_STOP_AT_GAP_REQ)) {
+            s->stopped_state = sdhc_not_stopped;
+        }
     } else if ((value & SDHC_CONTINUE_REQ) && s->stopped_state &&
             (s->blkgap & SDHC_STOP_AT_GAP_REQ) == 0) {
         if (s->stopped_state == sdhc_gap_read) {
