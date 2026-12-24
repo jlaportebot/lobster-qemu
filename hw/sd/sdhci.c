@@ -304,6 +304,7 @@ static void coroutine_fn sdhci_co_entry(void *opaque)
     SDHCIState *s = opaque;
 
     s->co_job(s);
+    s->co_abort = false;
     s->cmd_dropped = false;
     s->data_dropped = false;
     s->co = NULL;
@@ -319,7 +320,6 @@ static void sdhci_run(SDHCIState *s, void (*job)(SDHCIState *))
     }
     assert(!s->co);
     s->co_job = job;
-    s->co_abort = false;
     s->co = qemu_coroutine_create(sdhci_co_entry, s);
     qemu_coroutine_enter(s->co);
 }
@@ -394,10 +394,22 @@ static void sdhci_bus_quiesce(DeviceState *dev)
     }
 }
 
+/*
+ * A failure of the host backend that nothing is left to report: an aborted
+ * request's, or that of a command which had no data phase.
+ */
+static void sdhci_drop_io_error(SDHCIState *s)
+{
+    if (s->async_dma) {
+        sdbus_take_io_error(&s->sdbus);
+    }
+}
+
 /* False if the transfer must not go on after a request to the card */
 static bool sdhci_card_moved(SDHCIState *s)
 {
     if (s->co_abort) {
+        sdhci_drop_io_error(s);
         return false;
     }
     if (s->async_dma && sdbus_take_io_error(&s->sdbus)) {
@@ -521,6 +533,7 @@ static bool sdhci_end_command_phase(SDHCIState *s, uint8_t cmd, bool *failed)
 {
     s->cmd_in_flight = false;
     if (s->co_abort) {
+        sdhci_drop_io_error(s);
         return false;
     }
     s->prnsts &= ~(SDHC_CMD_INHIBIT | SDHC_DATA_INHIBIT |
@@ -544,6 +557,7 @@ static void sdhci_send_command(SDHCIState *s)
     request.arg = s->argument;
 
     trace_sdhci_send_command(request.cmd, request.arg);
+    sdhci_drop_io_error(s);
     rlen = sdbus_do_command(&s->sdbus, &request, response);
     if (s->co && qemu_coroutine_self() == s->co &&
         !sdhci_end_command_phase(s, request.cmd, &failed)) {
@@ -629,7 +643,9 @@ static void sdhci_read_block_from_card(SDHCIState *s)
 
     if (!FIELD_EX32(s->hostctl2, SDHC_HOSTCTL2, EXECUTE_TUNING)) {
         /* Device is not in tuning */
-        sdbus_read_data(&s->sdbus, s->fifo_buffer, blk_size);
+        if (!sdhci_card_read(s, s->fifo_buffer, blk_size)) {
+            return;
+        }
     }
 
     if (FIELD_EX32(s->hostctl2, SDHC_HOSTCTL2, EXECUTE_TUNING)) {
@@ -731,7 +747,9 @@ static void sdhci_write_block_to_card(SDHCIState *s)
         }
     }
 
-    sdbus_write_data(&s->sdbus, s->fifo_buffer, s->blksize & BLOCK_SIZE_MASK);
+    if (!sdhci_card_write(s, s->fifo_buffer, s->blksize & BLOCK_SIZE_MASK)) {
+        return;
+    }
 
     /* Next data can be written through BUFFER DATORT register */
     s->prnsts |= SDHC_SPACE_AVAILABLE;

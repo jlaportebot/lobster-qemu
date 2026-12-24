@@ -1089,6 +1089,110 @@ static void add_line_reset_tests(void)
     qtest_add_func("/bcm2712-sdhci/async/stop-erase", test_async_stop_erase);
 }
 
+/* The host fails every access to sector 160 */
+#define BAD_SECTOR      160
+#define FAILING_DRIVE(event) \
+    "driver=raw,file.driver=blkdebug,file.image.filename=%s," \
+    "file.inject-error.0.event=" event "," \
+    "file.inject-error.0.sector=160"
+#define R_BDATA         0x20
+#define PRNSTS_SPACE    (1u << 10)
+#define PRNSTS_DATA     (1u << 11)
+#define INT_WBUFRDY     0x10
+#define INT_RBUFRDY     0x20
+
+/* The request failed: an error, no data, no completion, lines free */
+static void assert_card_error(Card *card)
+{
+    g_assert_cmphex(qtest_readw(card->qts, SDHCI_BASE + R_ERRINTSTS), ==,
+                    ERR_DATA_CRC);
+    g_assert_cmphex(interrupts(card) & (INT_ERR | INT_TRSCMP), ==, INT_ERR);
+    g_assert_cmphex(present_state(card) &
+                    (PRNSTS_BUSY | PRNSTS_SPACE | PRNSTS_DATA), ==, 0);
+}
+
+static void fill_data_port(Card *card)
+{
+    for (int i = 0; i < BLOCK / 4; i++) {
+        qtest_writel(card->qts, SDHCI_BASE + R_BDATA, i);
+    }
+}
+
+static void test_pio_write_error(void)
+{
+    Card card;
+
+    card_start_drive(&card, SDHC_BYTES, FAILING_DRIVE("write_aio"));
+    single_start(&card, 24, BAD_SECTOR, 0);
+    fill_data_port(&card);
+    assert_card_error(&card);
+    command(&card, 12, 0, RSP_48_BUSY);
+    assert_usable(&card);
+    card_stop(&card);
+}
+
+/* CMD17 reads the card as a command, CMD18 while the data port is drained */
+static void test_pio_read_error(const void *opaque)
+{
+    const int cmd = (uintptr_t)opaque;
+    Card card;
+
+    card_start_drive(&card, SDHC_BYTES, FAILING_DRIVE("read_aio"));
+    single_start(&card, cmd, BAD_SECTOR, TRN_READ);
+    g_assert_cmphex(interrupts(&card) & INT_RBUFRDY, ==, 0);
+    assert_card_error(&card);
+    command(&card, 12, 0, RSP_48_BUSY);
+    assert_usable(&card);
+    card_stop(&card);
+}
+
+/* A failed read that had no data phase to report it */
+static void test_error_without_data(void)
+{
+    Card card;
+
+    card_start_drive(&card, SDHC_BYTES, FAILING_DRIVE("read_aio"));
+    command(&card, 17, BAD_SECTOR, RSP_48);
+    command(&card, 12, 0, RSP_48_BUSY);
+    assert_usable(&card);
+    card_stop(&card);
+}
+
+/* The host fails a request that is then aborted by @opaque's reset */
+static void test_aborted_error(const void *opaque)
+{
+    const uint8_t which = (uintptr_t)opaque;
+    g_autofree uint8_t *data = pattern(8 * BLOCK, 35);
+    Card card;
+
+    card_start_drive(&card, SDHC_BYTES,
+                     FAILING_DRIVE("write_aio") ",throttling.iops-total=1");
+    write_eight(&card, data);
+    wait_slow(&card, INT_TRSCMP);
+    single_start(&card, 24, BAD_SECTOR, TRN_DMA);
+    qtest_writeb(card.qts, SDHCI_BASE + R_SWRST, which);
+    if (which == RESET_ALL) {
+        card_init(&card);
+    } else {
+        command(&card, 12, 0, RSP_48_BUSY);
+    }
+    assert_usable(&card);
+    card_stop(&card);
+}
+
+static void add_io_error_tests(void)
+{
+    qtest_add_func("/bcm2712-sdhci/io-error/pio-write", test_pio_write_error);
+    qtest_add_data_func("/bcm2712-sdhci/io-error/pio-read-single",
+                        (void *)(uintptr_t)17, test_pio_read_error);
+    qtest_add_data_func("/bcm2712-sdhci/io-error/pio-read-multi",
+                        (void *)(uintptr_t)18, test_pio_read_error);
+    qtest_add_func("/bcm2712-sdhci/io-error/no-data",
+                   test_error_without_data);
+    qtest_add_data_func("/bcm2712-sdhci/io-error/aborted",
+                        (void *)(uintptr_t)RESET_DATA, test_aborted_error);
+}
+
 static void add_async_tests(void)
 {
     qtest_add_func("/bcm2712-sdhci/async/pending", test_async_pending);
@@ -1132,5 +1236,6 @@ int main(int argc, char **argv)
     add_dma_error_tests();
     add_async_tests();
     add_line_reset_tests();
+    add_io_error_tests();
     return g_test_run();
 }
