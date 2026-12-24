@@ -119,6 +119,6 @@ if [ $rc -eq 0 ]; then
     echo "PASS: desktop-ready after ~${i}s"
 else
     echo "FAIL: no desktop-ready within ${BOOT_TIMEOUT}s"
-    tail -20 serial.log qemu.stderr 2>/dev/null
+    tail -n 20 serial.log qemu.stderr 2>/dev/null
 fi
 exit $rc

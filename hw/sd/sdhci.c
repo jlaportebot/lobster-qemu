@@ -485,7 +485,6 @@ static void sdhci_data_transfer(void *opaque);
 
 #define BLOCK_SIZE_MASK (4 * KiB - 1)
 
-/* Show the response and completion; false if the card did not answer */
 /* The busy signal of an R1b response ends with transfer complete */
 static void sdhci_end_busy(SDHCIState *s)
 {
@@ -510,6 +509,7 @@ static void sdhci_complete_dropped_command(SDHCIState *s, bool failed)
     }
 }
 
+/* Show the response and completion; false if the card did not answer */
 static bool sdhci_complete_command(SDHCIState *s, const uint8_t *response,
                                    int rlen, bool failed)
 {
