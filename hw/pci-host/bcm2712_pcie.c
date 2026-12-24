@@ -234,14 +234,10 @@ static uint64_t bcm2712_pcie_read(void *opaque, hwaddr offset, unsigned size)
                      (offset & 3) * 8, size * 8);
 }
 
-/* PERST# holds the slot's device in reset */
+/* PERST# is a cold reset of everything behind the root port */
 static void bcm2712_pcie_assert_perst(BCM2712PCIeState *s)
 {
-    PCIDevice *dev = bcm2712_pcie_endpoint_bus(s)->devices[0];
-
-    if (dev) {
-        pci_device_reset(dev);
-    }
+    bus_cold_reset(BUS(bcm2712_pcie_endpoint_bus(s)));
 }
 
 static void bcm2712_pcie_reg_write(BCM2712PCIeState *s, hwaddr offset,

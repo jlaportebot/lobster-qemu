@@ -7,6 +7,7 @@
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "qobject/qdict.h"
+#include "hw/pci/pci_regs.h"
 #include "rp1-test.h"
 
 static void test_root_port(void)
@@ -191,6 +192,27 @@ static void test_root_port_migration(void)
     rmdir(dir);
 }
 
+/* PERST# resets every function behind the port, not only the first */
+static void test_perst_secondary_bus(void)
+{
+    QTestState *qts = qtest_init(
+        "-machine raspi5b "
+        "-device pci-testdev,bus=pcie.1,addr=0.0,multifunction=on "
+        "-device pci-testdev,bus=pcie.1,addr=0.1");
+    uint64_t command = PCIE1_BASE + PCIE_CFG_DATA + PCI_COMMAND;
+
+    qtest_writel(qts, PCIE1_BASE + PCIE_MISC_CTRL, PCIE_MISC_PERSTB);
+    pcie_config_write(qts, PCIE1_BASE, 0, PCI_PRIMARY_BUS, 0x00010100);
+    qtest_writel(qts, PCIE1_BASE + PCIE_CFG_INDEX, (1 << 20) | (1 << 12));
+    qtest_writew(qts, command, PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    g_assert_cmphex(qtest_readw(qts, command), ==,
+                    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    qtest_writel(qts, PCIE1_BASE + PCIE_MISC_CTRL, 0);
+    qtest_writel(qts, PCIE1_BASE + PCIE_MISC_CTRL, PCIE_MISC_PERSTB);
+    g_assert_cmphex(qtest_readw(qts, command), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -202,5 +224,6 @@ int main(int argc, char **argv)
     qtest_add_func("/bcm2712-pcie/outbound", test_outbound_window);
     qtest_add_func("/bcm2712-pcie/root-port-reset", test_root_port_reset);
     qtest_add_func("/bcm2712-pcie/migration", test_root_port_migration);
+    qtest_add_func("/bcm2712-pcie/perst", test_perst_secondary_bus);
     return g_test_run();
 }
