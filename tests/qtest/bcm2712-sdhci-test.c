@@ -780,6 +780,27 @@ static void test_async_stop_and_migrate(void)
     card_stop(&card);
 }
 
+#define PRNSTS_CARD     (1u << 16)
+#define INT_REMOVE      0x80
+
+/* The card is gone: the transfer ended with an error and nothing follows */
+static void assert_removed(Card *card)
+{
+    for (int i = 0; i < 2; i++) {
+        g_assert_cmphex(present_state(card) &
+                        (PRNSTS_CARD | PRNSTS_CMD_INHIBIT | PRNSTS_BUSY),
+                        ==, 0);
+        g_assert_cmphex(interrupts(card) &
+                        (INT_REMOVE | INT_ERR | INT_TRSCMP | INT_DMA),
+                        ==, INT_REMOVE | INT_ERR);
+        g_assert_cmphex(qtest_readw(card->qts, SDHCI_BASE + R_ERRINTSTS), ==,
+                        ERR_DATA_CRC);
+        g_assert_cmpuint(qtest_readw(card->qts, SDHCI_BASE + R_BLKCNT), ==,
+                         PENDING_BLOCKS);
+        qtest_clock_step(card->qts, 10LL * SLOW_STEP_NS);
+    }
+}
+
 static void test_async_eject(void)
 {
     g_autofree uint8_t *data = NULL;
@@ -790,8 +811,7 @@ static void test_async_eject(void)
     assert_pending(&card);
     qtest_qmp_assert_success(card.qts, "{'execute': 'eject', 'arguments':"
                              " {'device': 'sd0', 'force': true}}");
-    qtest_clock_step(card.qts, 10LL * SLOW_STEP_NS);
-    present_state(&card);
+    assert_removed(&card);
     assert_qmp_quick(card.qts);
     card_stop(&card);
 }
