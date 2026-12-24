@@ -220,6 +220,10 @@ jobs:
           $env:PATH = "$d\bin;C:\Windows\System32;C:\Windows;C:\Program Files\Git\bin;C:\Program Files\Git\usr\bin"
           $env:SMOKE_GDB = "$env:RUNNER_TEMP\msys64\ucrt64\bin\gdb.exe"
           if (-not (Test-Path $env:SMOKE_GDB)) { $env:SMOKE_GDB = "" }
+          # A missing DLL or entry point must end the process with a status,
+          # not stop it behind a message box nobody sees; children inherit.
+          Add-Type -Namespace Smoke -Name Win32 -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);'
+          [void][Smoke.Win32]::SetErrorMode(0x8001)
           & "C:\Program Files\Git\bin\bash.exe" .github/scripts/smoke.sh ("$d/bin" -replace "\\","/") ("$env:RUNNER_TEMP/smoke-pkg" -replace "\\","/")
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload serial log on failure
