@@ -329,13 +329,14 @@ static DeviceState *bcm2712_realize_pcie(BCM2712State *s, DeviceState *reset,
 typedef struct BCM2712MIPConfig {
     const char *name;
     hwaddr base;
-    int spi;            /* of the first vector */
+    int spi;            /* of vector 0 */
     int first_vector;
     int num_vectors;
 } BCM2712MIPConfig;
 
 static const BCM2712MIPConfig bcm2712_mip_config[] = {
     { "mip0", 0x1000130000ULL, 128, 0, 64 },
+    /* the driver adds brcm,msi-offset to the SPI base too: 255 to 262 */
     { "mip1", 0x1000131000ULL, 247, 8, 8 },
 };
 
@@ -354,7 +355,8 @@ static bool bcm2712_realize_mip(BCM2712State *s,
     for (int i = 0; i < config->num_vectors; i++) {
         qdev_connect_gpio_out(dev, config->first_vector + i,
                               qdev_get_gpio_in(DEVICE(&s->gic),
-                                               config->spi + i));
+                                               config->spi +
+                                               config->first_vector + i));
     }
     return true;
 }
@@ -369,6 +371,7 @@ static bool bcm2712_realize_pcie_blocks(BCM2712State *s, Error **errp)
     DeviceState *reset = qdev_new(TYPE_BCM2712_RESET);
     DeviceState *pcie = NULL;
     PCIBus *bus;
+    PCIDevice *rp1;
 
     object_property_add_child(OBJECT(s), "reset-controller", OBJECT(reset));
     if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(reset), errp)) {
@@ -388,8 +391,9 @@ static bool bcm2712_realize_pcie_blocks(BCM2712State *s, Error **errp)
     }
     /* RP1 is soldered to the last of them */
     bus = bcm2712_pcie_endpoint_bus(BCM2712_PCIE(pcie));
-    if (!pci_realize_and_unref(pci_new(PCI_DEVFN(0, 0), TYPE_RP1), bus,
-                               errp)) {
+    rp1 = pci_new(PCI_DEVFN(0, 0), TYPE_RP1);
+    object_property_add_child(OBJECT(s), "rp1", OBJECT(rp1));
+    if (!pci_realize_and_unref(rp1, bus, errp)) {
         return false;
     }
     /* the invented flat RP1 goes away */

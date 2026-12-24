@@ -135,6 +135,8 @@ static inline void gic_watch_spi(QTestState *qts, int spi)
 {
     int id = spi + 32;
 
+    /* an SPI that targets no CPU never shows as pending */
+    qtest_writeb(qts, GICD_BASE + 0x800 + id, 1);
     qtest_writel(qts, GICD_BASE + 0xc00 + id / 16 * 4, 0xaaaaaaaa);
     qtest_writel(qts, GICD_BASE + 0x280 + id / 32 * 4, 1u << (id % 32));
 }
