@@ -15,6 +15,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/misc/unimp.h"
 #include "hw/misc/bcm2712_iommu.h"
+#include "hw/misc/bcm2712_avs.h"
 #include "hw/misc/bcm2712_rescal.h"
 #include "hw/irq.h"
 #include "hw/intc/arm_gic.h"
@@ -230,6 +231,22 @@ static bool bcm2712_realize_mmc(BCM2712State *s, Error **errp)
     return true;
 }
 
+/* avs-monitor@7d542000, as an offset in the peripheral window */
+#define BCM2712_AVS_OFFSET 0x1542000
+static bool bcm2712_realize_avs(BCM2712State *s, Error **errp)
+{
+    BCMSocPeripheralBaseState *ps = BCM_SOC_PERIPHERALS_BASE(&s->peripherals);
+    DeviceState *dev = qdev_new(TYPE_BCM2712_AVS);
+
+    object_property_add_child(OBJECT(s), "avs", OBJECT(dev));
+    if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), errp)) {
+        return false;
+    }
+    memory_region_add_subregion(&ps->peri_mr, BCM2712_AVS_OFFSET,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0));
+    return true;
+}
+
 static bool bcm2712_map_new_device(BCM2712State *s, const char *type,
                                    const char *name, hwaddr base,
                                    Error **errp)
@@ -344,7 +361,8 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
                              BCM2712_PERI_BASE, 1);
 
     bcm2712_map_dt_windows(s);
-    if (!bcm2712_realize_axi_blocks(s, errp)) {
+    if (!bcm2712_realize_avs(s, errp) ||
+        !bcm2712_realize_axi_blocks(s, errp)) {
         return;
     }
     bcm2712_map_mailbox(s);
