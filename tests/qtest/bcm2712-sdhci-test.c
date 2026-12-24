@@ -1222,6 +1222,34 @@ static void add_single_sdma_tests(void)
                         (void *)0, test_single_sdma_lines);
 }
 
+#define R_BLKGAP        0x2a
+#define BLKGAP_STOP     0x01
+#define BLKGAP_CONTINUE 0x02
+/* A block gap CONTINUE must not move data beside a transfer in flight */
+static void test_async_blkgap_continue(void)
+{
+    g_autofree uint8_t *data = NULL;
+    Card card;
+
+    card_start_drive(&card, SDHC_BYTES, SLOW_DRIVE);
+    data = start_pending_write(&card);
+    assert_pending(&card);
+    qtest_writeb(card.qts, SDHCI_BASE + R_BLKGAP, BLKGAP_STOP);
+    qtest_writeb(card.qts, SDHCI_BASE + R_BLKGAP, BLKGAP_CONTINUE);
+    g_assert_cmpuint(qtest_readw(card.qts, SDHCI_BASE + R_BLKCNT), ==,
+                     PENDING_BLOCKS);
+    assert_pending(&card);
+    wait_slow(&card, INT_TRSCMP);
+    assert_file(&card, PENDING_FIRST * BLOCK, data, PENDING_BLOCKS * BLOCK);
+    card_stop(&card);
+}
+
+static void add_fence_tests(void)
+{
+    qtest_add_func("/bcm2712-sdhci/async/blkgap-continue",
+                   test_async_blkgap_continue);
+}
+
 static void add_async_tests(void)
 {
     qtest_add_func("/bcm2712-sdhci/async/pending", test_async_pending);
@@ -1267,5 +1295,6 @@ int main(int argc, char **argv)
     add_line_reset_tests();
     add_io_error_tests();
     add_single_sdma_tests();
+    add_fence_tests();
     return g_test_run();
 }

@@ -248,12 +248,18 @@ static void sdhci_raise_insertion_irq(void *opaque)
     }
 }
 
+static void sdhci_bus_quiesce(DeviceState *dev);
+
 static void sdhci_set_inserted(DeviceState *dev, bool level)
 {
     SDHCIState *s = (SDHCIState *)dev;
 
     trace_sdhci_set_inserted(level ? "insert" : "eject");
     qemu_set_irq(s->card_inserted, level);
+    if (!level) {
+        /* A card that goes, medium and all or not, takes its transfer along */
+        sdhci_bus_quiesce(dev);
+    }
     if ((s->norintsts & SDHC_NIS_REMOVE) && level) {
         /* Give target some time to notice card ejection */
         timer_mod(s->insert_timer,
@@ -1509,7 +1515,11 @@ static inline void sdhci_blkgap_write(SDHCIState *s, uint8_t value)
     }
     s->blkgap = value & SDHC_STOP_AT_GAP_REQ;
 
-    if ((value & SDHC_CONTINUE_REQ) && s->stopped_state &&
+    if ((value & SDHC_CONTINUE_REQ) && s->co) {
+        /* PIO would move data beside the transfer in flight */
+        qemu_log_mask(LOG_GUEST_ERROR, "SDHCI: CONTINUE request ignored "
+                      "while a transfer is in flight\n");
+    } else if ((value & SDHC_CONTINUE_REQ) && s->stopped_state &&
             (s->blkgap & SDHC_STOP_AT_GAP_REQ) == 0) {
         if (s->stopped_state == sdhc_gap_read) {
             s->prnsts |= SDHC_DAT_LINE_ACTIVE | SDHC_DOING_READ;
