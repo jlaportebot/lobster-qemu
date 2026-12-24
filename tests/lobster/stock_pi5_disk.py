@@ -14,6 +14,8 @@ Checks: A the root filesystem mounts from the image's own cmdline.txt PARTUUID
 console (again after the first boot's "reboot", and after one inside QEMU),
 once the journal, forwarded to that console, says the boot has finished,
 C the account logs in, the card is mmcblk0, and "poweroff" ends QEMU.  At the
+The network checks (stock_pi5_net.py) need the host to reach the package
+mirrors.  At the
 end every serial log and every dmesg must be free of errors that
 stock_pi5_log.py does not explain.
 
@@ -34,6 +36,7 @@ import sys
 import time
 
 from stock_pi5_log import bad_lines, clean, unknown_dmesg
+import stock_pi5_net
 
 USER = "pitest"
 SECTOR = 512
@@ -334,6 +337,7 @@ def qemu_argv(options, overlay, cmdline, reboot_exits):
     drive = f"if=sd,format=qcow2,file={overlay},{CARD_CACHE}"
     argv += ["-append", cmdline, "-drive", drive,
              "-display", "none", "-monitor", "none", "-serial", "stdio"]
+    argv += stock_pi5_net.qemu_args(options.work)
     return argv + (["-no-reboot"] if reboot_exits else [])
 
 
@@ -453,6 +457,7 @@ def check_system(guest, options, results):
     check(results, "C no failed units",
           "0 loaded units listed" in outputs["systemctl --failed"])
     check_rp1(guest, options, results)
+    check_network(guest, options, results)
     check_dmesg(guest, options, results)
 
 
@@ -461,6 +466,18 @@ def check_rp1(guest, options, results):
         status, output = command(guest, line, options.timeout)
         print(f"--- $ {line} (status {status})\n{output}", flush=True)
         check(results, name, bool(re.search(pattern, clean(output))))
+
+
+def check_network(guest, options, results):
+    def run(line):
+        status, output = command(guest, line, options.timeout)
+        print(f"--- $ {line[:100]} (status {status})\n{output}", flush=True)
+        return clean(output)
+
+    # emulation is slow: less data, a shorter run
+    size, seconds = (1 << 30, 60) if options.accel == "kvm" else (64 << 20, 20)
+    stock_pi5_net.check_network(options.work, run, check, results, size,
+                                seconds)
 
 
 def restart_through_firmware(guest, options, base, overlay):
