@@ -33,7 +33,7 @@ import subprocess
 import sys
 import time
 
-from stock_pi5_log import bad_lines, unknown_dmesg
+from stock_pi5_log import bad_lines, clean, unknown_dmesg
 
 USER = "pitest"
 SECTOR = 512
@@ -74,6 +74,25 @@ COMMANDS = ("systemctl is-system-running --wait", "systemd-analyze",
             "systemd-analyze blame | head -n 15", GENERATOR_TIMES,
             "uname -a", "lscpu", "free -h", "lsblk", "cat /proc/cmdline",
             "systemctl --failed")
+# RP1 behind PCIe: the functions of the real board, interrupts through MSI-X
+# and MIP, and a GPIO edge made by switching the pull of an input
+RP1_CHECKS = (
+    ("C lspci shows the BCM2712 root port", "lspci -nn",
+     r"0002:00:00\.0 PCI bridge .*\[14e4:2712\] \(rev 30\)"),
+    ("C lspci shows RP1", "lspci -nn",
+     r"0002:01:00\.0 .*Raspberry Pi.*\[1de4:0001\]"),
+    ("C the firmware mailbox of RP1 took interrupts",
+     "grep rp1_irq_chip /proc/interrupts",
+     r"(?m)^\s*\d+:(\s+\d+){0,3}\s+[1-9]\d*\b.*rp1_irq_chip\s+58 Level"),
+    ("C pinctrl drives a GPIO high", "pinctrl set 4 op dh; pinctrl get 4",
+     r"4: op .*\| hi"),
+    ("C gpioset drives a GPIO low",
+     "gpioset -t0 -c gpiochip0 4=0; pinctrl get 4", r"4: op .*\| lo"),
+    ("C gpiomon sees an edge through the RP1 interrupt",
+     "pinctrl set 5 ip pd; (sleep 2; pinctrl set 5 pu) & "
+     "timeout 20 gpiomon -n 1 -e rising -c gpiochip0 5; wait",
+     r"(?m)rising\s.*\b5\b"),
+)
 
 
 class BootError(Exception):
@@ -425,7 +444,15 @@ def check_system(guest, options, results):
         re.search(r"^CPU\(s\):\s+4$", outputs["lscpu"], re.M)))
     check(results, "C no failed units",
           "0 loaded units listed" in outputs["systemctl --failed"])
+    check_rp1(guest, options, results)
     check_dmesg(guest, options, results)
+
+
+def check_rp1(guest, options, results):
+    for name, line, pattern in RP1_CHECKS:
+        status, output = command(guest, line, options.timeout)
+        print(f"--- $ {line} (status {status})\n{output}", flush=True)
+        check(results, name, bool(re.search(pattern, clean(output))))
 
 
 def restart_through_firmware(guest, options, base, overlay):
