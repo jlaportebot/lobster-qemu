@@ -594,6 +594,10 @@ static void sdhci_issue_command(SDHCIState *s)
     /* CMD17 reads the card and CMD38 erases it while being processed */
     if (s->async_dma && (cmd == 17 || cmd == 38)) {
         s->prnsts |= SDHC_CMD_INHIBIT | SDHC_DATA_INHIBIT;
+        if (cmd == 17 && (s->cmdreg & SDHC_CMD_DATA_PRESENT)) {
+            /* The host read behind the command is its data phase too */
+            s->prnsts |= SDHC_DAT_LINE_ACTIVE | SDHC_DOING_READ;
+        }
         s->cmd_in_flight = true;
         sdhci_run(s, sdhci_send_command);
     } else {
@@ -1016,6 +1020,9 @@ static void sdhci_sdma_transfer_single_block(SDHCIState *s)
     uint32_t datacnt = s->blksize & BLOCK_SIZE_MASK;
     MemTxResult res;
 
+    s->prnsts |= SDHC_DATA_INHIBIT | SDHC_DAT_LINE_ACTIVE |
+                 (s->trnmod & SDHC_TRNS_READ ? SDHC_DOING_READ
+                                             : SDHC_DOING_WRITE);
     if (s->trnmod & SDHC_TRNS_READ) {
         if (!sdhci_card_read(s, s->fifo_buffer, datacnt)) {
             return;

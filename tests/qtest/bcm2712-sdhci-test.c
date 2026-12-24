@@ -1193,6 +1193,35 @@ static void add_io_error_tests(void)
                         (void *)(uintptr_t)RESET_DATA, test_aborted_error);
 }
 
+#define PRNSTS_WRITING  (1u << 8)
+#define PRNSTS_READING  (1u << 9)
+
+/* The lines of a single block SDMA transfer while the host still works */
+static void test_single_sdma_lines(const void *opaque)
+{
+    const bool read = (uintptr_t)opaque;
+    const uint32_t lines = PRNSTS_DATA_INHIBIT | PRNSTS_DAT_ACTIVE |
+                           (read ? PRNSTS_READING : PRNSTS_WRITING);
+    g_autofree uint8_t *data = pattern(8 * BLOCK, 36);
+    Card card;
+
+    slow_card_with_data(&card, data);
+    single_start(&card, read ? 17 : 24, 8, TRN_DMA | (read ? TRN_READ : 0));
+    g_assert_cmphex(present_state(&card) & PRNSTS_BUSY, ==, lines);
+    g_assert_cmphex(interrupts(&card) & INT_TRSCMP, ==, 0);
+    wait_slow(&card, INT_TRSCMP);
+    assert_lines_free(&card);
+    card_stop(&card);
+}
+
+static void add_single_sdma_tests(void)
+{
+    qtest_add_data_func("/bcm2712-sdhci/async/single-read-lines",
+                        (void *)1, test_single_sdma_lines);
+    qtest_add_data_func("/bcm2712-sdhci/async/single-write-lines",
+                        (void *)0, test_single_sdma_lines);
+}
+
 static void add_async_tests(void)
 {
     qtest_add_func("/bcm2712-sdhci/async/pending", test_async_pending);
@@ -1237,5 +1266,6 @@ int main(int argc, char **argv)
     add_async_tests();
     add_line_reset_tests();
     add_io_error_tests();
+    add_single_sdma_tests();
     return g_test_run();
 }
