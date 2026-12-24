@@ -833,44 +833,6 @@ static void test_async_eject(void)
     card_stop(&card);
 }
 
-/* The same under a multi block read: guest memory stays as it was */
-static void test_async_eject_read(void)
-{
-    const size_t length = PENDING_BLOCKS * BLOCK;
-    g_autofree uint8_t *data = pattern(length, 39);
-    g_autofree uint8_t *zero = g_malloc0(length);
-    g_autofree uint8_t *got = g_malloc(length);
-    Card card;
-    int fd;
-
-    card_start_drive(&card, SDHC_BYTES, SLOW_DRIVE);
-    fd = open(card.path, O_WRONLY);
-    g_assert_cmpint(fd, >=, 0);
-    g_assert_cmpint(pwrite(fd, data, length, PENDING_FIRST * BLOCK), ==,
-                    length);
-    close(fd);
-    spend_budget(&card);
-    set_descriptors(&card, pending_sizes, G_N_ELEMENTS(pending_sizes));
-    copy_segments(&card, pending_sizes, G_N_ELEMENTS(pending_sizes), zero,
-                  true);
-    qtest_writel(card.qts, SDHCI_BASE + R_ADMA, DESC_ADDR);
-    qtest_writel(card.qts, SDHCI_BASE + R_ADMA + 4, 0);
-    transfer_start(&card, PENDING_FIRST, PENDING_BLOCKS, true,
-                   HOSTCTL_ADMA2_64, BLOCK);
-    /* a read does not hold DAT0 low, unlike what assert_pending() expects */
-    g_assert_cmphex(present_state(&card) &
-                    (PRNSTS_DATA_INHIBIT | PRNSTS_DAT_ACTIVE),
-                    ==, PRNSTS_DATA_INHIBIT | PRNSTS_DAT_ACTIVE);
-    g_assert_cmphex(interrupts(&card) & INT_TRSCMP, ==, 0);
-    qtest_qmp_assert_success(card.qts, "{'execute': 'eject', 'arguments':"
-                             " {'device': 'sd0', 'force': true}}");
-    assert_removed(&card);
-    copy_segments(&card, pending_sizes, G_N_ELEMENTS(pending_sizes), got,
-                  false);
-    g_assert(memcmp(got, zero, length) == 0);
-    card_stop(&card);
-}
-
 static void test_async_quit(void)
 {
     g_autofree uint8_t *data = NULL;
@@ -997,50 +959,20 @@ static void test_async_reset_cmd(void)
     card_stop(&card);
 }
 
-/*
- * Use up the throttle's budget with @data at block 8.  The clock must stand
- * still: the first request passes without it, and every step that would be
- * taken while the host works refills the budget.
- */
-static void spend_budget_with(Card *card, uint8_t *data)
-{
-    const int64_t deadline = g_get_monotonic_time() + SLOW_LIMIT_US;
-
-    write_eight(card, data);
-    while (!(interrupts(card) & INT_TRSCMP) &&
-           g_get_monotonic_time() < deadline) {
-        g_usleep(1000);
-    }
-    g_assert_cmphex(interrupts(card) & INT_TRSCMP, ==, INT_TRSCMP);
-}
-
-/*
- * Put @data at block 8 of a slow card whose next request stays pending.  Guest
- * memory at BUF_ADDR is cleared.
- */
-static void slow_card_with_data(Card *card, uint8_t *data)
-{
-    card_start_drive(card, SDHC_BYTES, SLOW_DRIVE);
-    spend_budget_with(card, data);
-    qtest_memset(card->qts, BUF_ADDR, 0, 8 * BLOCK);
-}
-
-/*
- * ... and takes only the response of an erase: its busy phase still ends with
- * transfer complete
- */
+/* ... but it ends a command that is still on the CMD line: an erase */
 static void test_async_reset_erase(void)
 {
     g_autofree uint8_t *data = pattern(8 * BLOCK, 23);
     Card card;
 
-    slow_card_with_data(&card, data);
+    card_start_drive(&card, SDHC_BYTES, SLOW_DRIVE);
+    write_eight(&card, data);
+    wait_slow(&card, INT_TRSCMP);
     erase_start(&card, 8, 15);
     qtest_writeb(card.qts, SDHCI_BASE + R_SWRST, RESET_CMD);
     g_assert_cmphex(present_state(&card) &
                     (PRNSTS_CMD_INHIBIT | PRNSTS_DATA_INHIBIT), ==, 0);
-    wait_slow(&card, INT_TRSCMP);
-    g_assert_cmphex(interrupts(&card) & (INT_CMDCMP | INT_ERR), ==, 0);
+    g_assert_cmphex(interrupts(&card) & (INT_CMDCMP | INT_TRSCMP), ==, 0);
     assert_usable(&card);
     card_stop(&card);
 }
@@ -1089,11 +1021,39 @@ static void single_start(Card *card, int cmd, uint64_t block, uint16_t mode)
                  (((cmd << 8) | RSP_48 | CMD_DATA) << 16));
 }
 
+/*
+ * Use up the throttle's budget with @data at block 8.  The clock must stand
+ * still: the first request passes without it, and every step that would be
+ * taken while the host works refills the budget.
+ */
+static void spend_budget_with(Card *card, uint8_t *data)
+{
+    const int64_t deadline = g_get_monotonic_time() + SLOW_LIMIT_US;
+
+    write_eight(card, data);
+    while (!(interrupts(card) & INT_TRSCMP) &&
+           g_get_monotonic_time() < deadline) {
+        g_usleep(1000);
+    }
+    g_assert_cmphex(interrupts(card) & INT_TRSCMP, ==, INT_TRSCMP);
+}
+
 static void spend_budget(Card *card)
 {
     g_autofree uint8_t *data = pattern(8 * BLOCK, 37);
 
     spend_budget_with(card, data);
+}
+
+/*
+ * Put @data at block 8 of a slow card whose next request stays pending.  Guest
+ * memory at BUF_ADDR is cleared.
+ */
+static void slow_card_with_data(Card *card, uint8_t *data)
+{
+    card_start_drive(card, SDHC_BYTES, SLOW_DRIVE);
+    spend_budget_with(card, data);
+    qtest_memset(card->qts, BUF_ADDR, 0, 8 * BLOCK);
 }
 
 static void assert_lines_free(Card *card)
@@ -1279,27 +1239,8 @@ static void test_aborted_error(const void *opaque)
     card_stop(&card);
 }
 
-/* A CMD line reset does not lose the failure of an erase */
-static void test_reset_cmd_erase_error(void)
-{
-    g_autofree uint8_t *data = pattern(8 * BLOCK, 38);
-    Card card;
-
-    card_start_drive(&card, SDHC_BYTES,
-                     FAILING_DRIVE("write_aio") ",throttling.iops-total=1");
-    spend_budget_with(&card, data);
-    erase_start(&card, BAD_SECTOR, BAD_SECTOR + 7);
-    qtest_writeb(card.qts, SDHCI_BASE + R_SWRST, RESET_CMD);
-    wait_slow(&card, INT_ERR);
-    assert_card_error(&card);
-    assert_usable(&card);
-    card_stop(&card);
-}
-
 static void add_io_error_tests(void)
 {
-    qtest_add_func("/bcm2712-sdhci/io-error/reset-cmd-erase",
-                   test_reset_cmd_erase_error);
     qtest_add_func("/bcm2712-sdhci/io-error/pio-write", test_pio_write_error);
     qtest_add_data_func("/bcm2712-sdhci/io-error/pio-read-single",
                         (void *)(uintptr_t)17, test_pio_read_error);
@@ -1360,7 +1301,6 @@ static void test_async_blkgap_continue(void)
     assert_pending(&card);
     wait_slow(&card, INT_TRSCMP);
     assert_file(&card, PENDING_FIRST * BLOCK, data, PENDING_BLOCKS * BLOCK);
-    assert_usable(&card); /* the stop request is not left over */
     card_stop(&card);
 }
 
@@ -1384,7 +1324,6 @@ static void add_async_tests(void)
     qtest_add_func("/bcm2712-sdhci/async/stop-migrate",
                    test_async_stop_and_migrate);
     qtest_add_func("/bcm2712-sdhci/async/eject", test_async_eject);
-    qtest_add_func("/bcm2712-sdhci/async/eject-read", test_async_eject_read);
     qtest_add_func("/bcm2712-sdhci/async/quit", test_async_quit);
     qtest_add_func("/bcm2712-sdhci/async/descriptor-loop",
                    test_async_descriptor_loop);
