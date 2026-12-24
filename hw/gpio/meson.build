@@ -14,6 +14,7 @@ system_ss.add(when: 'CONFIG_RASPI', if_true: files(
     'bcm2835_gpio.c',
     'bcm2838_gpio.c',
     'bcm2712_rp1_gpio.c',
+  'rp1_gpio.c',
     'brcmstb_gpio.c'
 ))
 system_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_gpio.c'))
