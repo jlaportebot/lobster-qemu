@@ -6,6 +6,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
+#include "qobject/qdict.h"
 #include "rp1-test.h"
 
 #define CFG(n)      (RP1_APBS + 8 + 4 * (n))
@@ -110,6 +111,56 @@ static void test_reset(void)
     qtest_quit(qts);
 }
 
+/* A configured chip behind a configured link survives migration */
+static void test_migration(void)
+{
+    g_autofree char *path = g_strdup_printf("%s/rp1-migration-%d",
+                                            g_get_tmp_dir(), getpid());
+    g_autofree char *out = g_strdup_printf("exec:cat > %s", path);
+    g_autofree char *in = g_strdup_printf("-machine raspi5b -incoming "
+                                          "'exec:cat %s'", path);
+    QTestState *from = qtest_init("-machine raspi5b");
+    QTestState *to;
+
+    rp1_bring_up(from);
+    rp1_msix_setup(from);
+    qtest_writel(from, RP1_BAR2 + 0x100, 0xcafef00d);
+    qtest_writel(from, CFG_SET(58), IACK_EN | ENABLE);
+    /* GPIO 4 drives high; a doorbell interrupt is enabled */
+    qtest_writel(from, RP1_BAR1 + 0xd0000 + 4 * 8 + 4, 0x85);
+    qtest_writel(from, RP1_BAR1 + 0xe0000 + 4, 1u << 4);
+    qtest_writel(from, RP1_BAR1 + 0xe0000, 1u << 4);
+    qtest_qmp_assert_success(from, "{ 'execute': 'migrate', "
+                             "'arguments': { 'uri': %s } }", out);
+    for (;;) {
+        QDict *rsp = qtest_qmp_assert_success_ref(
+            from, "{ 'execute': 'query-migrate' }");
+        const char *status = qdict_get_try_str(rsp, "status");
+        bool done = !g_strcmp0(status, "completed");
+
+        g_assert_cmpstr(status, !=, "failed");
+        qobject_unref(rsp);
+        if (done) {
+            break;
+        }
+        g_usleep(10000);
+    }
+    qtest_quit(from);
+
+    to = qtest_init(in);
+    qtest_qmp_eventwait(to, "RESUME");
+    g_assert_cmphex(pcie_config_read(to, PCIE2_BASE, 1, 0), ==, 0x00011de4);
+    g_assert_cmphex(qtest_readl(to, RP1_BAR2 + 0x100), ==, 0xcafef00d);
+    g_assert_cmphex(qtest_readl(to, CFG(58)), ==, IACK_EN | ENABLE);
+    g_assert_cmphex(qtest_readl(to, RP1_BAR1 + 0xe0000), ==, 1u << 4);
+    /* MSI-X table, inbound window and MIP came along */
+    gic_watch_spi(to, 128 + 58);
+    qtest_writel(to, CFG_SET(58), TEST);
+    g_assert_true(rp1_vector_taken(to, 58));
+    qtest_quit(to);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -117,5 +168,6 @@ int main(int argc, char **argv)
     qtest_add_func("/rp1/bar-sizes", test_bar_sizes);
     qtest_add_func("/rp1/interrupts", test_edge_and_level);
     qtest_add_func("/rp1/reset", test_reset);
+    qtest_add_func("/rp1/migration", test_migration);
     return g_test_run();
 }
