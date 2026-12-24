@@ -200,19 +200,28 @@ static void copy_segments(Card *card, const uint32_t *sizes, int count,
     }
 }
 
+#define SLOW_LIMIT_US (30 * G_USEC_PER_SEC)
+
 /*
- * Wait for the end of the transfer.  A long ADMA table continues on a timer,
- * so the virtual clock has to move.
+ * Wait for one of the status bits in @mask.  A long ADMA table continues on a
+ * timer, so the virtual clock has to move; the card I/O takes host time, so
+ * the deadline is a real one.
  */
-static void wait_complete(Card *card)
+static uint16_t wait_status(Card *card, uint16_t mask)
 {
+    const int64_t deadline = g_get_monotonic_time() + SLOW_LIMIT_US;
     uint16_t status = 0;
 
-    for (int i = 0; i < 1000 && !(status & INT_TRSCMP); i++) {
+    while (!(status & mask) && g_get_monotonic_time() < deadline) {
         qtest_clock_step(card->qts, STEP_NS);
         status = qtest_readw(card->qts, SDHCI_BASE + R_NORINTSTS);
     }
-    g_assert(status & INT_TRSCMP);
+    return status;
+}
+
+static void wait_complete(Card *card)
+{
+    g_assert(wait_status(card, INT_TRSCMP) & INT_TRSCMP);
 }
 
 static void transfer_start(Card *card, uint64_t block, uint32_t blocks,
@@ -343,7 +352,7 @@ static void check_boundary_stop(Card *card, uint32_t blocks,
     qtest_memset(card->qts, BUF_ADDR, 0, 2 * boundary);
     qtest_writel(card->qts, SDHCI_BASE + R_SDMA, BUF_ADDR);
     transfer_start(card, 9, blocks, true, HOSTCTL_SDMA, BLOCK);
-    g_assert_cmphex(qtest_readw(card->qts, SDHCI_BASE + R_NORINTSTS) &
+    g_assert_cmphex(wait_status(card, INT_DMA | INT_TRSCMP) &
                     (INT_DMA | INT_TRSCMP), ==, INT_DMA);
     g_assert_cmpuint(qtest_readw(card->qts, SDHCI_BASE + R_BLKSIZE + 2), ==,
                      blocks - boundary / BLOCK);
@@ -559,7 +568,6 @@ static void test_block_count(const void *opaque)
  */
 #define SLOW_DRIVE "format=raw,file=%s,throttling.iops-total=1"
 #define SLOW_STEP_NS (100 * 1000 * 1000)
-#define SLOW_LIMIT_US (30 * G_USEC_PER_SEC)
 #define PRNSTS_CMD_INHIBIT  (1u << 0)
 #define PRNSTS_DATA_INHIBIT (1u << 1)
 #define PRNSTS_DAT_ACTIVE   (1u << 2)
@@ -601,7 +609,13 @@ static void wait_slow(Card *card, uint16_t wanted)
     g_assert_cmphex(interrupts(card) & wanted, ==, wanted);
 }
 
-/* Start a four descriptor write that the throttle keeps in flight */
+static void spend_budget(Card *card);
+
+/*
+ * Start a four descriptor write that the throttle keeps in flight.  On a new
+ * SLOW_DRIVE its first request passes at once; call spend_budget() first where
+ * no block of the transfer may be counted before the clock is stepped.
+ */
 static uint8_t *start_pending_write(Card *card)
 {
     uint8_t *data = pattern(PENDING_BLOCKS * BLOCK, 11);
@@ -807,8 +821,11 @@ static void test_async_eject(void)
     Card card;
 
     card_start_drive(&card, SDHC_BYTES, SLOW_DRIVE);
+    spend_budget(&card);
     data = start_pending_write(&card);
     assert_pending(&card);
+    g_assert_cmpuint(qtest_readw(card.qts, SDHCI_BASE + R_BLKCNT), ==,
+                     PENDING_BLOCKS);
     qtest_qmp_assert_success(card.qts, "{'execute': 'eject', 'arguments':"
                              " {'device': 'sd0', 'force': true}}");
     assert_removed(&card);
@@ -1005,14 +1022,37 @@ static void single_start(Card *card, int cmd, uint64_t block, uint16_t mode)
 }
 
 /*
- * Put @data at block 8 of a slow card and use up the throttle's budget, so
- * that the next request stays pending.  Guest memory at BUF_ADDR is cleared.
+ * Use up the throttle's budget with @data at block 8.  The clock must stand
+ * still: the first request passes without it, and every step that would be
+ * taken while the host works refills the budget.
+ */
+static void spend_budget_with(Card *card, uint8_t *data)
+{
+    const int64_t deadline = g_get_monotonic_time() + SLOW_LIMIT_US;
+
+    write_eight(card, data);
+    while (!(interrupts(card) & INT_TRSCMP) &&
+           g_get_monotonic_time() < deadline) {
+        g_usleep(1000);
+    }
+    g_assert_cmphex(interrupts(card) & INT_TRSCMP, ==, INT_TRSCMP);
+}
+
+static void spend_budget(Card *card)
+{
+    g_autofree uint8_t *data = pattern(8 * BLOCK, 37);
+
+    spend_budget_with(card, data);
+}
+
+/*
+ * Put @data at block 8 of a slow card whose next request stays pending.  Guest
+ * memory at BUF_ADDR is cleared.
  */
 static void slow_card_with_data(Card *card, uint8_t *data)
 {
     card_start_drive(card, SDHC_BYTES, SLOW_DRIVE);
-    write_eight(card, data);
-    wait_slow(card, INT_TRSCMP);
+    spend_budget_with(card, data);
     qtest_memset(card->qts, BUF_ADDR, 0, 8 * BLOCK);
 }
 
@@ -1187,8 +1227,7 @@ static void test_aborted_error(const void *opaque)
 
     card_start_drive(&card, SDHC_BYTES,
                      FAILING_DRIVE("write_aio") ",throttling.iops-total=1");
-    write_eight(&card, data);
-    wait_slow(&card, INT_TRSCMP);
+    spend_budget_with(&card, data);
     single_start(&card, 24, BAD_SECTOR, TRN_DMA);
     qtest_writeb(card.qts, SDHCI_BASE + R_SWRST, which);
     if (which == RESET_ALL) {
@@ -1252,6 +1291,7 @@ static void test_async_blkgap_continue(void)
     Card card;
 
     card_start_drive(&card, SDHC_BYTES, SLOW_DRIVE);
+    spend_budget(&card);
     data = start_pending_write(&card);
     assert_pending(&card);
     qtest_writeb(card.qts, SDHCI_BASE + R_BLKGAP, BLKGAP_STOP);
