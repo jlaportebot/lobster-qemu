@@ -18,6 +18,8 @@
 #include "hw/misc/bcm2712_avs.h"
 #include "hw/misc/bcm2712_rescal.h"
 #include "hw/misc/bcm2712_reset.h"
+#include "hw/intc/bcm2712_mip.h"
+#include "hw/misc/rp1.h"
 #include "hw/pci-host/bcm2712_pcie.h"
 #include "hw/irq.h"
 #include "hw/intc/arm_gic.h"
@@ -301,9 +303,9 @@ static const BCM2712PCIeConfig bcm2712_pcie_config[] = {
     { "pcie2", "pcie.2", 0x1000120000ULL, 0xe5, 44 },
 };
 
-static bool bcm2712_realize_pcie(BCM2712State *s, DeviceState *reset,
-                                 const BCM2712PCIeConfig *config,
-                                 Error **errp)
+static DeviceState *bcm2712_realize_pcie(BCM2712State *s, DeviceState *reset,
+                                         const BCM2712PCIeConfig *config,
+                                         Error **errp)
 {
     DeviceState *dev = qdev_new(TYPE_BCM2712_PCIE);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
@@ -311,7 +313,7 @@ static bool bcm2712_realize_pcie(BCM2712State *s, DeviceState *reset,
     object_property_add_child(OBJECT(s), config->name, OBJECT(dev));
     qdev_prop_set_string(dev, "bus-name", config->bus_name);
     if (!sysbus_realize_and_unref(sbd, errp)) {
-        return false;
+        return NULL;
     }
     sysbus_mmio_map(sbd, 0, config->base);
     for (int i = 0; i < PCI_NUM_PINS; i++) {
@@ -320,6 +322,40 @@ static bool bcm2712_realize_pcie(BCM2712State *s, DeviceState *reset,
     }
     qdev_connect_gpio_out(reset, config->reset_line,
                           qdev_get_gpio_in_named(dev, "bridge-reset", 0));
+    return dev;
+}
+
+/* msi-controller@130000 and @131000: MSI-X vectors to SPIs */
+typedef struct BCM2712MIPConfig {
+    const char *name;
+    hwaddr base;
+    int spi;            /* of the first vector */
+    int first_vector;
+    int num_vectors;
+} BCM2712MIPConfig;
+
+static const BCM2712MIPConfig bcm2712_mip_config[] = {
+    { "mip0", 0x1000130000ULL, 128, 0, 64 },
+    { "mip1", 0x1000131000ULL, 247, 8, 8 },
+};
+
+static bool bcm2712_realize_mip(BCM2712State *s,
+                                const BCM2712MIPConfig *config, Error **errp)
+{
+    DeviceState *dev = qdev_new(TYPE_BCM2712_MIP);
+
+    object_property_add_child(OBJECT(s), config->name, OBJECT(dev));
+    qdev_prop_set_uint32(dev, "first-vector", config->first_vector);
+    qdev_prop_set_uint32(dev, "num-vectors", config->num_vectors);
+    if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), errp)) {
+        return false;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, config->base);
+    for (int i = 0; i < config->num_vectors; i++) {
+        qdev_connect_gpio_out(dev, config->first_vector + i,
+                              qdev_get_gpio_in(DEVICE(&s->gic),
+                                               config->spi + i));
+    }
     return true;
 }
 
@@ -331,16 +367,30 @@ static bool bcm2712_realize_pcie_blocks(BCM2712State *s, Error **errp)
 {
     BCM2712PeripheralState *ps = &s->peripherals;
     DeviceState *reset = qdev_new(TYPE_BCM2712_RESET);
+    DeviceState *pcie = NULL;
+    PCIBus *bus;
 
     object_property_add_child(OBJECT(s), "reset-controller", OBJECT(reset));
     if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(reset), errp)) {
         return false;
     }
     sysbus_mmio_map(SYS_BUS_DEVICE(reset), 0, BCM2712_RESET_BASE);
-    for (int i = 0; i < ARRAY_SIZE(bcm2712_pcie_config); i++) {
-        if (!bcm2712_realize_pcie(s, reset, &bcm2712_pcie_config[i], errp)) {
+    for (int i = 0; i < ARRAY_SIZE(bcm2712_mip_config); i++) {
+        if (!bcm2712_realize_mip(s, &bcm2712_mip_config[i], errp)) {
             return false;
         }
+    }
+    for (int i = 0; i < ARRAY_SIZE(bcm2712_pcie_config); i++) {
+        pcie = bcm2712_realize_pcie(s, reset, &bcm2712_pcie_config[i], errp);
+        if (!pcie) {
+            return false;
+        }
+    }
+    /* RP1 is soldered to the last of them */
+    bus = bcm2712_pcie_endpoint_bus(BCM2712_PCIE(pcie));
+    if (!pci_realize_and_unref(pci_new(PCI_DEVFN(0, 0), TYPE_RP1), bus,
+                               errp)) {
+        return false;
     }
     /* the invented flat RP1 goes away */
     memory_region_set_enabled(
@@ -610,25 +660,28 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     sysbus_connect_irq(SYS_BUS_DEVICE(&ps->rp1.uart1), 0,
                        qdev_get_gpio_in(gicdev, GIC_SPI_INTERRUPT_RP1_UART1));
 
-    /* RP1 MIP MSI Controller 0 - 64 SPIs starting at SPI 0x80 (128) */
-    for (i = 0; i < 64; i++) {
-        qdev_connect_gpio_out(DEVICE(&ps->rp1.mip_msi0), i,
-                              qdev_get_gpio_in(gicdev, 0x80 + i));
-    }
+    /* the MIPs of the flat RP1; the real ones are with the PCIe blocks */
+    if (s->lobster_compat) {
+        /* RP1 MIP MSI Controller 0 - 64 SPIs starting at SPI 0x80 (128) */
+        for (i = 0; i < 64; i++) {
+            qdev_connect_gpio_out(DEVICE(&ps->rp1.mip_msi0), i,
+                                  qdev_get_gpio_in(gicdev, 0x80 + i));
+        }
 
-    /* RP1 MIP MSI Controller 1 - 8 SPIs starting at SPI 0xF7 (247) with offset 8 */
-    for (i = 0; i < 8; i++) {
-        qdev_connect_gpio_out(DEVICE(&ps->rp1.mip_msi1), i,
-                              qdev_get_gpio_in(gicdev, 0xF7 + i));
-    }
+        /* RP1 MIP MSI Controller 1 - 8 SPIs starting at SPI 0xF7 (247) with offset 8 */
+        for (i = 0; i < 8; i++) {
+            qdev_connect_gpio_out(DEVICE(&ps->rp1.mip_msi1), i,
+                                  qdev_get_gpio_in(gicdev, 0xF7 + i));
+        }
 
-    /* Map MSI controllers at their AXI bus addresses (from DT) */
-    /* msi-controller@130000: reg = <0x10 0x130000 0x00 0xc0> -> 0x1000130000 */
-    memory_region_add_subregion(get_system_memory(), 0x1000130000ULL,
-                                &ps->rp1.mip_msi0.mmio);
-    /* msi-controller@131000: reg = <0x10 0x131000 0x00 0xc0> -> 0x1000131000 */
-    memory_region_add_subregion(get_system_memory(), 0x1000131000ULL,
-                                &ps->rp1.mip_msi1.mmio);
+        /* Map MSI controllers at their AXI bus addresses (from DT) */
+        /* msi-controller@130000: reg = <0x10 0x130000 0x00 0xc0> -> 0x1000130000 */
+        memory_region_add_subregion(get_system_memory(), 0x1000130000ULL,
+                                    &ps->rp1.mip_msi0.mmio);
+        /* msi-controller@131000: reg = <0x10 0x131000 0x00 0xc0> -> 0x1000131000 */
+        memory_region_add_subregion(get_system_memory(), 0x1000131000ULL,
+                                    &ps->rp1.mip_msi1.mmio);
+    }
 
     /* DMA 0-15 to GPU interrupt controller */
     for (i = 0; i < 16; i++) {

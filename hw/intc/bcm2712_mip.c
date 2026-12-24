@@ -13,7 +13,9 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qapi/error.h"
 #include "hw/irq.h"
+#include "hw/pci/msi.h"
 #include "hw/qdev-properties.h"
 #include "hw/intc/bcm2712_mip.h"
 #include "migration/vmstate.h"
@@ -113,6 +115,20 @@ static void bcm2712_mip_reset(DeviceState *dev)
     s->mask = UINT64_MAX;
 }
 
+static void bcm2712_mip_realize(DeviceState *dev, Error **errp)
+{
+    BCM2712MIPState *s = BCM2712_MIP(dev);
+
+    if (s->first_vector > BCM2712_MIP_VECTORS ||
+        s->num_vectors > BCM2712_MIP_VECTORS - s->first_vector) {
+        error_setg(errp, "bcm2712-mip: at most %d vectors",
+                   BCM2712_MIP_VECTORS);
+        return;
+    }
+    /* an MSI-X message raises its interrupt: devices may use MSI-X */
+    msi_nonbroken = true;
+}
+
 static void bcm2712_mip_init(Object *obj)
 {
     BCM2712MIPState *s = BCM2712_MIP(obj);
@@ -146,6 +162,7 @@ static void bcm2712_mip_class_init(ObjectClass *oc, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
+    dc->realize = bcm2712_mip_realize;
     dc->vmsd = &vmstate_bcm2712_mip;
     device_class_set_legacy_reset(dc, bcm2712_mip_reset);
     device_class_set_props(dc, bcm2712_mip_properties);

@@ -402,6 +402,7 @@ static void rp1_class_init(ObjectClass *oc, void *data)
     dc->desc = "Raspberry Pi RP1 I/O controller";
     dc->vmsd = &vmstate_rp1;
     dc->user_creatable = false;
+    dc->hotpluggable = false;
     device_class_set_legacy_reset(dc, rp1_reset);
 }
 
