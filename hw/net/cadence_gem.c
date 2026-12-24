@@ -34,6 +34,8 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "system/dma.h"
+#include "system/runstate.h"
+#include "qemu/atomic.h"
 #include "net/checksum.h"
 #include "net/eth.h"
 
@@ -293,6 +295,7 @@ REG32(DESCONF5, 0x290)
 REG32(DESCONF6, 0x294)
     FIELD(DESCONF6, DMA_ADDR_64B, 23, 1)
 REG32(DESCONF7, 0x298)
+REG32(DESCONF10, 0x2a4)
 
 REG32(INT_Q1_STATUS, 0x400)
 REG32(INT_Q1_MASK, 0x640)
@@ -304,6 +307,8 @@ REG32(RECEIVE_Q1_PTR, 0x480)
 REG32(RECEIVE_Q7_PTR, 0x498)
 
 REG32(TBQPH, 0x4c8)
+REG32(TXBDCTRL, 0x4cc)
+REG32(RXBDCTRL, 0x4d0)
 REG32(RBQPH, 0x4d4)
 
 REG32(INT_Q1_ENABLE, 0x600)
@@ -403,6 +408,11 @@ REG32(TYPE2_COMPARE_0_WORD_1, 0x704)
 
 #define DESC_1_USED 0x80000000
 #define DESC_1_LENGTH 0x00001FFF
+#define DESC_1_TX_LENGTH_14 0x00003FFF
+#define DESC_1_TX_NO_CRC 0x00010000
+#define DESC_1_TX_STAMPED 0x00800000
+#define DESC_0_RX_STAMPED 0x00000004
+#define DESC_1_RX_CSUM_SHIFT 22
 
 #define DESC_1_TX_WRAP 0x40000000
 #define DESC_1_TX_LAST 0x00008000
@@ -421,6 +431,15 @@ REG32(TYPE2_COMPARE_0_WORD_1, 0x704)
 #define DESC_1_RX_EOF 0x00008000
 
 #define GEM_MODID_VALUE 0x00020118
+#define GEM_DCFG1_VALUE 0x02D00111
+#define GEM_DCFG2_VALUE 0x2ab10000
+#define GEM_DCFG5_VALUE 0x002f2045
+#define BDCTRL_TS_MODE  0x30
+
+/* Descriptors read from a ring before others get to run */
+#define GEM_TX_BUDGET   1024
+/* A frame's FCS, which QEMU's network layer does not carry */
+#define GEM_FCS_LEN     4
 
 static inline uint64_t tx_desc_get_buffer(CadenceGEMState *s, uint32_t *desc)
 {
@@ -452,19 +471,21 @@ static inline unsigned tx_desc_get_last(uint32_t *desc)
     return (desc[1] & DESC_1_TX_LAST) ? 1 : 0;
 }
 
-static inline unsigned tx_desc_get_length(uint32_t *desc)
+static inline unsigned tx_desc_get_length(CadenceGEMState *s, uint32_t *desc)
 {
-    return desc[1] & DESC_1_LENGTH;
+    return desc[1] & (s->tx_length_14bit ? DESC_1_TX_LENGTH_14
+                                         : DESC_1_LENGTH);
 }
 
-static inline void print_gem_tx_desc(uint32_t *desc, uint8_t queue)
+static inline void print_gem_tx_desc(CadenceGEMState *s, uint32_t *desc,
+                                     uint8_t queue)
 {
     DB_PRINT("TXDESC (queue %" PRId8 "):\n", queue);
     DB_PRINT("bufaddr: 0x%08x\n", *desc);
     DB_PRINT("used_hw: %d\n", tx_desc_get_used(desc));
     DB_PRINT("wrap:    %d\n", tx_desc_get_wrap(desc));
     DB_PRINT("last:    %d\n", tx_desc_get_last(desc));
-    DB_PRINT("length:  %d\n", tx_desc_get_length(desc));
+    DB_PRINT("length:  %d\n", tx_desc_get_length(s, desc));
 }
 
 static inline uint64_t rx_desc_get_buffer(CadenceGEMState *s, uint32_t *desc)
@@ -576,7 +597,8 @@ static uint32_t gem_get_max_buf_len(CadenceGEMState *s, bool tx)
 static void gem_set_isr(CadenceGEMState *s, int q, uint32_t flag)
 {
     if (q == 0) {
-        s->regs[R_ISR] |= flag & ~(s->regs[R_IMR]);
+        s->regs[R_ISR] |= s->irq_clear_on_write ? flag
+                          : flag & ~(s->regs[R_IMR]);
     } else {
         s->regs[R_INT_Q1_STATUS + q - 1] |= flag &
                                       ~(s->regs[R_INT_Q1_MASK + q - 1]);
@@ -621,6 +643,12 @@ static void gem_init_register_masks(CadenceGEMState *s)
     memset(&s->regs_w1c[0], 0, sizeof(s->regs_w1c));
     s->regs_w1c[R_TXSTATUS] = 0x000001F7;
     s->regs_w1c[R_RXSTATUS] = 0x0000000F;
+
+    if (s->irq_clear_on_write) {
+        s->regs_ro[R_ISR] = 0;
+        s->regs_rtc[R_ISR] = 0;
+        s->regs_w1c[R_ISR] = 0xFFFFFFFF;
+    }
 
     /* Mask of register bits which are write only */
     memset(&s->regs_wo[0], 0, sizeof(s->regs_wo));
@@ -671,6 +699,10 @@ static bool gem_can_receive(NetClientState *nc)
         return false;
     }
 
+    if (s->rx_descriptor_retry) {
+        return true;
+    }
+
     for (i = 0; i < s->num_priority_queues; i++) {
         if (rx_desc_get_ownership(s->rx_desc[i]) != 1) {
             break;
@@ -700,7 +732,12 @@ static void gem_update_int_status(CadenceGEMState *s)
 {
     int i;
 
-    qemu_set_irq(s->irq[0], !!s->regs[R_ISR]);
+    uint32_t isr = s->regs[R_ISR];
+
+    if (s->irq_clear_on_write) {
+        isr &= ~s->regs[R_IMR];
+    }
+    qemu_set_irq(s->irq[0], !!isr);
 
     for (i = 1; i < s->num_priority_queues; ++i) {
         qemu_set_irq(s->irq[i], !!s->regs[R_INT_Q1_STATUS + i - 1]);
@@ -1033,25 +1070,155 @@ static hwaddr gem_get_rx_desc_addr(CadenceGEMState *s, int q)
     return gem_get_desc_addr(s, false, q);
 }
 
+static void gem_rx_no_buffer(CadenceGEMState *s, int q)
+{
+    s->regs[R_RXSTATUS] |= R_RXSTATUS_BUF_NOT_AVAILABLE_MASK;
+    gem_set_isr(s, q, R_ISR_RX_USED_MASK);
+    /* Handle interrupt consequences */
+    gem_update_int_status(s);
+}
+
 static void gem_get_rx_desc(CadenceGEMState *s, int q)
 {
     hwaddr desc_addr = gem_get_rx_desc_addr(s, q);
+    size_t len = sizeof(uint32_t) * gem_get_desc_len(s, true);
+    MemTxResult result;
 
     DB_PRINT("read descriptor 0x%" HWADDR_PRIx "\n", desc_addr);
 
-    /* read current descriptor */
-    address_space_read(&s->dma_as, desc_addr, MEMTXATTRS_UNSPECIFIED,
-                       s->rx_desc[q],
-                       sizeof(uint32_t) * gem_get_desc_len(s, true));
+    /* the word with the ownership bit first: the driver writes it last */
+    result = address_space_read(&s->dma_as, desc_addr, MEMTXATTRS_UNSPECIFIED,
+                                s->rx_desc[q], sizeof(uint32_t));
+    smp_rmb(); /* a guest CPU may be writing the descriptor */
+    result |= address_space_read(&s->dma_as, desc_addr + 4,
+                                 MEMTXATTRS_UNSPECIFIED, &s->rx_desc[q][1],
+                                 len - 4);
+    if (result != MEMTX_OK) {
+        /* a ring in a hole of the address space takes no frame */
+        memset(s->rx_desc[q], 0, sizeof(s->rx_desc[q]));
+        rx_desc_set_ownership(s->rx_desc[q]);
+    }
 
     /* Descriptor owned by software ? */
     if (rx_desc_get_ownership(s->rx_desc[q]) == 1) {
         DB_PRINT("descriptor 0x%" HWADDR_PRIx " owned by sw.\n", desc_addr);
-        s->regs[R_RXSTATUS] |= R_RXSTATUS_BUF_NOT_AVAILABLE_MASK;
-        gem_set_isr(s, q, R_ISR_RX_USED_MASK);
-        /* Handle interrupt consequences */
-        gem_update_int_status(s);
+        /* hardware that looks again only reports it when a frame is there */
+        if (!s->rx_descriptor_retry) {
+            gem_rx_no_buffer(s, q);
+        }
     }
+}
+
+/* Write a used descriptor back, handing it over with the last store */
+static void gem_put_rx_desc(CadenceGEMState *s, int q)
+{
+    hwaddr desc_addr = gem_get_rx_desc_addr(s, q);
+    size_t len = sizeof(uint32_t) * gem_get_desc_len(s, true);
+
+    address_space_write(&s->dma_as, desc_addr + 4, MEMTXATTRS_UNSPECIFIED,
+                        &s->rx_desc[q][1], len - 4);
+    smp_wmb(); /* the driver reads the rest once it sees the ownership bit */
+    address_space_write(&s->dma_as, desc_addr, MEMTXATTRS_UNSPECIFIED,
+                        s->rx_desc[q], sizeof(uint32_t));
+}
+
+static void gem_stamp_desc(CadenceGEMState *s, uint32_t *desc, bool rx)
+{
+    uint32_t mode = s->regs[rx ? R_RXBDCTRL : R_TXBDCTRL] & BDCTRL_TS_MODE;
+    uint32_t ext = rx ? R_DMACFG_RX_BD_EXT_MODE_EN_MASK
+                      : R_DMACFG_TX_BD_EXT_MODE_EN_MASK;
+    int len = gem_get_desc_len(s, rx);
+
+    if (!s->tsu_clk_hz || !mode || !(s->regs[R_DMACFG] & ext)) {
+        return;
+    }
+    cadence_gem_tsu_stamp(&s->tsu, s->tsu_clk_hz, &desc[len - 2],
+                          &desc[len - 1]);
+    if (rx) {
+        desc[0] |= DESC_0_RX_STAMPED;
+    } else {
+        desc[1] |= DESC_1_TX_STAMPED;
+    }
+}
+
+/* Where a frame's IP packet carries its segment */
+typedef struct GEMSegment {
+    const uint8_t *addrs;       /* source and destination address */
+    unsigned addrs_len;
+    size_t start, end;          /* of the segment within the frame */
+    uint8_t proto;
+    bool is_ipv4;
+} GEMSegment;
+
+/* 1: found; 0: nothing the hardware checks; -1: a bad IPv4 header */
+static int gem_find_segment(const uint8_t *buf, size_t size, GEMSegment *seg)
+{
+    size_t l3 = ETH_HLEN;
+    uint16_t type;
+
+    if (size >= l3 + 4 && lduw_be_p(buf + 12) == ETH_P_VLAN) {
+        l3 += 4;
+    }
+    if (size < l3 + 20) {
+        return 0;
+    }
+    type = lduw_be_p(buf + l3 - 2);
+    seg->is_ipv4 = type == ETH_P_IP;
+    if (seg->is_ipv4) {
+        seg->start = l3 + (buf[l3] & 0xf) * 4;
+        seg->end = l3 + lduw_be_p(buf + l3 + 2);
+        seg->addrs = buf + l3 + 12;
+        seg->addrs_len = 8;
+        seg->proto = buf[l3 + 9];
+    } else if (type == ETH_P_IPV6 && size >= l3 + 40) {
+        seg->start = l3 + 40;
+        seg->end = seg->start + lduw_be_p(buf + l3 + 4);
+        seg->addrs = buf + l3 + 8;
+        seg->addrs_len = 32;
+        seg->proto = buf[l3 + 6];
+    } else {
+        return 0;
+    }
+    if (seg->start < l3 + 20 || seg->end < seg->start || seg->end > size) {
+        return 0;
+    }
+    if (seg->is_ipv4 &&
+        net_raw_checksum((uint8_t *)buf + l3, seg->start - l3)) {
+        return -1;
+    }
+    return 1;
+}
+
+/*
+ * Receive checksum offload: what the descriptor reports (0 nothing checked,
+ * 1 IP, 2 IP and TCP, 3 IP and UDP), or -1 for a frame the hardware discards.
+ */
+static int gem_rx_checksum(const uint8_t *buf, size_t size)
+{
+    GEMSegment seg;
+    int found = gem_find_segment(buf, size, &seg);
+    const uint8_t *l4;
+    unsigned len;
+    uint32_t sum;
+
+    if (found <= 0) {
+        return found;
+    }
+    l4 = buf + seg.start;
+    len = seg.end - seg.start;
+    /* fragments, other protocols and UDP without a checksum: IP only */
+    if ((seg.is_ipv4 && (lduw_be_p(seg.addrs - 6) & 0x3fff)) ||
+        !((seg.proto == IP_PROTO_TCP && len >= 20) ||
+          (seg.proto == IP_PROTO_UDP && len >= 8 && lduw_be_p(l4 + 6)))) {
+        return seg.is_ipv4;
+    }
+    /* the one's complement sum over the segment and its pseudo header */
+    sum = net_checksum_add(seg.addrs_len, (uint8_t *)seg.addrs) +
+          net_checksum_add(len, (uint8_t *)l4) + seg.proto + len;
+    if (net_checksum_finish(sum)) {
+        return -1;
+    }
+    return seg.proto == IP_PROTO_TCP ? 2 : 3;
 }
 
 /*
@@ -1067,11 +1234,21 @@ static ssize_t gem_receive(NetClientState *nc, const uint8_t *buf, size_t size)
     bool first_desc = true;
     int maf;
     int q = 0;
+    int csum = 0;
 
     /* Is this destination MAC address "for us" ? */
     maf = gem_mac_address_filter(s, buf);
     if (maf == GEM_RX_REJECT) {
         return size;  /* no, drop silently b/c it's not an error */
+    }
+
+    if (s->checksum_offload &&
+        FIELD_EX32(s->regs[R_NWCFG], NWCFG, RECV_CSUM_OFFLOAD_EN)) {
+        csum = gem_rx_checksum(buf, size);
+        if (csum < 0) {
+            s->regs[R_RXTCPCCNT]++;
+            return size;
+        }
     }
 
     /* Discard packets with receive length error enabled ? */
@@ -1152,11 +1329,23 @@ static ssize_t gem_receive(NetClientState *nc, const uint8_t *buf, size_t size)
         return -1;
     }
 
-    while (bytes_to_copy) {
-        hwaddr desc_addr;
+    if (s->rx_descriptor_retry) {
+        if (!FIELD_EX32(s->regs[R_NWCTRL], NWCTRL, ENABLE_RECEIVE)) {
+            return size;    /* the receiver is off: the frame is lost */
+        }
+        gem_get_rx_desc(s, q);
+        if (rx_desc_get_ownership(s->rx_desc[q])) {
+            /* keep the frame until the driver has given buffers back */
+            gem_rx_no_buffer(s, q);
+            return 0;
+        }
+    }
 
+    while (bytes_to_copy) {
         /* Do nothing if receive is not enabled. */
-        if (!gem_can_receive(nc)) {
+        if (!gem_can_receive(nc) ||
+            (s->rx_descriptor_retry &&
+             rx_desc_get_ownership(s->rx_desc[q]))) {
             return -1;
         }
 
@@ -1182,6 +1371,8 @@ static ssize_t gem_receive(NetClientState *nc, const uint8_t *buf, size_t size)
         if (bytes_to_copy == 0) {
             rx_desc_set_eof(s->rx_desc[q]);
             rx_desc_set_length(s->rx_desc[q], size);
+            s->rx_desc[q][1] |= csum << DESC_1_RX_CSUM_SHIFT;
+            gem_stamp_desc(s, s->rx_desc[q], true);
         }
         rx_desc_set_ownership(s->rx_desc[q]);
 
@@ -1204,10 +1395,7 @@ static ssize_t gem_receive(NetClientState *nc, const uint8_t *buf, size_t size)
         }
 
         /* Descriptor write-back.  */
-        desc_addr = gem_get_rx_desc_addr(s, q);
-        address_space_write(&s->dma_as, desc_addr, MEMTXATTRS_UNSPECIFIED,
-                            s->rx_desc[q],
-                            sizeof(uint32_t) * gem_get_desc_len(s, true));
+        gem_put_rx_desc(s, q);
 
         /* Next descriptor */
         if (rx_desc_get_wrap(s->rx_desc[q])) {
@@ -1279,157 +1467,229 @@ static void gem_transmit_updatestats(CadenceGEMState *s, const uint8_t *packet,
     }
 }
 
+/* Read a TX descriptor; the driver hands it over by writing its control word */
+static bool gem_get_tx_desc(CadenceGEMState *s, hwaddr addr, uint32_t *desc)
+{
+    MemTxResult result;
+
+    result = address_space_read(&s->dma_as, addr + 4, MEMTXATTRS_UNSPECIFIED,
+                                &desc[1], sizeof(uint32_t));
+    smp_rmb(); /* the buffer address is older than the control word */
+    result |= address_space_read(&s->dma_as, addr, MEMTXATTRS_UNSPECIFIED,
+                                 desc, sizeof(uint32_t) *
+                                 gem_get_desc_len(s, false));
+    if (result != MEMTX_OK) {
+        s->regs[R_TXSTATUS] |= R_TXSTATUS_AMBA_ERROR_MASK;
+        gem_set_isr(s, 0, R_ISR_AMBA_ERROR_MASK);
+        gem_update_int_status(s);
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Give the first descriptor of a sent frame back to the driver.  Only its
+ * control and timestamp words are written: the driver may be filling the
+ * descriptors next to it.
+ */
+static void gem_complete_tx_desc(CadenceGEMState *s, int q)
+{
+    hwaddr addr = gem_get_tx_desc_addr(s, q);
+    int len = gem_get_desc_len(s, false);
+    uint32_t desc[DESC_MAX_NUM_WORDS] = { 0 };
+
+    address_space_read(&s->dma_as, addr, MEMTXATTRS_UNSPECIFIED, desc,
+                       sizeof(uint32_t) * len);
+    tx_desc_set_used(desc);
+    gem_stamp_desc(s, desc, false);
+    if (desc[1] & DESC_1_TX_STAMPED) {
+        address_space_write(&s->dma_as, addr + 4 * (len - 2),
+                            MEMTXATTRS_UNSPECIFIED, &desc[len - 2], 8);
+        smp_wmb(); /* the timestamp is there before the used bit */
+    }
+    address_space_write(&s->dma_as, addr + 4, MEMTXATTRS_UNSPECIFIED,
+                        &desc[1], sizeof(uint32_t));
+}
+
+static void gem_send_frame(CadenceGEMState *s, unsigned len, uint32_t ctrl)
+{
+    /*
+     * With checksum offload, a driver that computed the FCS itself appended it
+     * and said so: the hardware then changes nothing in the frame.
+     */
+    if (s->checksum_offload && (ctrl & DESC_1_TX_NO_CRC) &&
+        len > GEM_FCS_LEN) {
+        len -= GEM_FCS_LEN;
+    } else if (FIELD_EX32(s->regs[R_DMACFG], DMACFG, TX_PBUF_CSUM_OFFLOAD)) {
+        net_checksum_calculate(s->tx_packet, len, CSUM_ALL);
+    }
+
+    /* Update MAC statistics */
+    gem_transmit_updatestats(s, s->tx_packet, len);
+
+    /* Send the packet somewhere */
+    if (s->phy_loop || FIELD_EX32(s->regs[R_NWCTRL], NWCTRL, LOOPBACK_LOCAL)) {
+        qemu_receive_packet(qemu_get_queue(s->nic), s->tx_packet, len);
+    } else {
+        qemu_send_packet(qemu_get_queue(s->nic), s->tx_packet, len);
+    }
+}
+
+/* The descriptor after this one */
+static hwaddr gem_next_tx_desc(CadenceGEMState *s, int q, hwaddr addr,
+                               uint32_t *desc)
+{
+    hwaddr base = 0;
+
+    if (!tx_desc_get_wrap(desc)) {
+        return addr + 4 * gem_get_desc_len(s, false);
+    }
+    if (FIELD_EX32(s->regs[R_DMACFG], DMACFG, DMA_ADDR_BUS_WIDTH)) {
+        base = (hwaddr)s->regs[R_TBQPH] << 32;
+    }
+    return base | gem_get_tx_queue_base_addr(s, q);
+}
+
+/* Gather one descriptor's buffer into the frame; false stops the queue */
+static bool gem_gather(CadenceGEMState *s, int q, hwaddr desc_addr,
+                       uint32_t *desc, unsigned used)
+{
+    unsigned len = tx_desc_get_length(s, desc);
+    unsigned space = MIN(gem_get_max_buf_len(s, true), sizeof(s->tx_packet)) -
+                     used;
+
+    print_gem_tx_desc(s, desc, q);
+
+    /*
+     * The real hardware would eat this (and possibly crash).
+     * For QEMU let's lend a helping hand.
+     */
+    if (tx_desc_get_buffer(s, desc) == 0 || len == 0) {
+        DB_PRINT("Invalid TX descriptor @ 0x%" HWADDR_PRIx "\n", desc_addr);
+        return false;
+    }
+    if (len > space) {
+        qemu_log_mask(LOG_GUEST_ERROR, "TX descriptor @ 0x%" HWADDR_PRIx
+                      " too large: size 0x%x space 0x%x\n", desc_addr, len,
+                      space);
+        gem_set_isr(s, q, R_ISR_AMBA_ERROR_MASK);
+        gem_update_int_status(s);
+        return false;
+    }
+    if (address_space_read(&s->dma_as, tx_desc_get_buffer(s, desc),
+                           MEMTXATTRS_UNSPECIFIED, s->tx_packet + used,
+                           len) != MEMTX_OK) {
+        gem_set_isr(s, q, R_ISR_AMBA_ERROR_MASK);
+        gem_update_int_status(s);
+        return false;
+    }
+    return true;
+}
+
+static void gem_finish_frame(CadenceGEMState *s, int q, hwaddr last_addr,
+                             uint32_t *last, unsigned len)
+{
+    gem_complete_tx_desc(s, q);
+    /* Advance the hardware current descriptor past this packet */
+    s->tx_desc_addr[q] = gem_next_tx_desc(s, q, last_addr, last);
+    DB_PRINT("TX descriptor next: 0x%08x\n", s->tx_desc_addr[q]);
+
+    s->regs[R_TXSTATUS] |= R_TXSTATUS_TRANSMIT_COMPLETE_MASK;
+    gem_set_isr(s, q, R_ISR_XMIT_COMPLETE_MASK);
+
+    /* Handle interrupt consequences */
+    gem_update_int_status(s);
+
+    gem_send_frame(s, len, last[1]);
+}
+
+/*
+ * Handle the descriptors of one queue which the hardware owns.  False: the
+ * budget ran out between two frames and the rest has to wait.
+ */
+static bool gem_transmit_queue(CadenceGEMState *s, int q, int *budget)
+{
+    uint32_t desc[DESC_MAX_NUM_WORDS];
+    hwaddr desc_addr = gem_get_tx_desc_addr(s, q);
+    unsigned total_bytes = 0;
+
+    if (!gem_get_tx_desc(s, desc_addr, desc)) {
+        return true;
+    }
+    while (!tx_desc_get_used(desc)) {
+        /* Do nothing if transmit is not enabled. */
+        if (!FIELD_EX32(s->regs[R_NWCTRL], NWCTRL, ENABLE_TRANSMIT)) {
+            return true;
+        }
+        if (!gem_gather(s, q, desc_addr, desc, total_bytes)) {
+            return true;
+        }
+        total_bytes += tx_desc_get_length(s, desc);
+        (*budget)--;
+
+        /* Last descriptor for this packet; hand the whole thing off */
+        if (tx_desc_get_last(desc)) {
+            gem_finish_frame(s, q, desc_addr, desc, total_bytes);
+            total_bytes = 0;
+            if (*budget <= 0) {
+                return false;
+            }
+        }
+        desc_addr = gem_next_tx_desc(s, q, desc_addr, desc);
+        if (!gem_get_tx_desc(s, desc_addr, desc)) {
+            return true;
+        }
+    }
+
+    s->regs[R_TXSTATUS] |= R_TXSTATUS_USED_BIT_READ_MASK;
+    /* IRQ TXUSED is defined only for queue 0 */
+    if (q == 0) {
+        gem_set_isr(s, 0, R_ISR_TX_USED_MASK);
+    }
+    gem_update_int_status(s);
+    return true;
+}
+
 /*
  * gem_transmit:
  * Fish packets out of the descriptor ring and feed them to QEMU
  */
 static void gem_transmit(CadenceGEMState *s)
 {
-    uint32_t desc[DESC_MAX_NUM_WORDS];
-    hwaddr packet_desc_addr;
-    uint8_t     *p;
-    unsigned    total_bytes;
-    int q = 0;
+    int budget = GEM_TX_BUDGET;
 
+    s->tx_pending = false;
     /* Do nothing if transmit is not enabled. */
     if (!FIELD_EX32(s->regs[R_NWCTRL], NWCTRL, ENABLE_TRANSMIT)) {
         return;
     }
 
-    DB_PRINT("\n");
-
-    /* The packet we will hand off to QEMU.
-     * Packets scattered across multiple descriptors are gathered to this
-     * one contiguous buffer first.
-     */
-    p = s->tx_packet;
-    total_bytes = 0;
-
-    for (q = s->num_priority_queues - 1; q >= 0; q--) {
-        /* read current descriptor */
-        packet_desc_addr = gem_get_tx_desc_addr(s, q);
-
-        DB_PRINT("read descriptor 0x%" HWADDR_PRIx "\n", packet_desc_addr);
-        address_space_read(&s->dma_as, packet_desc_addr,
-                           MEMTXATTRS_UNSPECIFIED, desc,
-                           sizeof(uint32_t) * gem_get_desc_len(s, false));
-        /* Handle all descriptors owned by hardware */
-        while (tx_desc_get_used(desc) == 0) {
-
-            /* Do nothing if transmit is not enabled. */
-            if (!FIELD_EX32(s->regs[R_NWCTRL], NWCTRL, ENABLE_TRANSMIT)) {
-                return;
-            }
-            print_gem_tx_desc(desc, q);
-
-            /* The real hardware would eat this (and possibly crash).
-             * For QEMU let's lend a helping hand.
-             */
-            if ((tx_desc_get_buffer(s, desc) == 0) ||
-                (tx_desc_get_length(desc) == 0)) {
-                DB_PRINT("Invalid TX descriptor @ 0x%" HWADDR_PRIx "\n",
-                         packet_desc_addr);
-                break;
-            }
-
-            if (tx_desc_get_length(desc) > gem_get_max_buf_len(s, true) -
-                                               (p - s->tx_packet)) {
-                qemu_log_mask(LOG_GUEST_ERROR, "TX descriptor @ 0x%" \
-                         HWADDR_PRIx " too large: size 0x%x space 0x%zx\n",
-                         packet_desc_addr, tx_desc_get_length(desc),
-                         gem_get_max_buf_len(s, true) - (p - s->tx_packet));
-                gem_set_isr(s, q, R_ISR_AMBA_ERROR_MASK);
-                break;
-            }
-
-            /* Gather this fragment of the packet from "dma memory" to our
-             * contig buffer.
-             */
-            address_space_read(&s->dma_as, tx_desc_get_buffer(s, desc),
-                               MEMTXATTRS_UNSPECIFIED,
-                               p, tx_desc_get_length(desc));
-            p += tx_desc_get_length(desc);
-            total_bytes += tx_desc_get_length(desc);
-
-            /* Last descriptor for this packet; hand the whole thing off */
-            if (tx_desc_get_last(desc)) {
-                uint32_t desc_first[DESC_MAX_NUM_WORDS];
-                hwaddr desc_addr = gem_get_tx_desc_addr(s, q);
-
-                /* Modify the 1st descriptor of this packet to be owned by
-                 * the processor.
-                 */
-                address_space_read(&s->dma_as, desc_addr,
-                                   MEMTXATTRS_UNSPECIFIED, desc_first,
-                                   sizeof(desc_first));
-                tx_desc_set_used(desc_first);
-                address_space_write(&s->dma_as, desc_addr,
-                                    MEMTXATTRS_UNSPECIFIED, desc_first,
-                                    sizeof(desc_first));
-                /* Advance the hardware current descriptor past this packet */
-                if (tx_desc_get_wrap(desc)) {
-                    s->tx_desc_addr[q] = gem_get_tx_queue_base_addr(s, q);
-                } else {
-                    s->tx_desc_addr[q] = packet_desc_addr +
-                                         4 * gem_get_desc_len(s, false);
-                }
-                DB_PRINT("TX descriptor next: 0x%08x\n", s->tx_desc_addr[q]);
-
-                s->regs[R_TXSTATUS] |= R_TXSTATUS_TRANSMIT_COMPLETE_MASK;
-                gem_set_isr(s, q, R_ISR_XMIT_COMPLETE_MASK);
-
-                /* Handle interrupt consequences */
-                gem_update_int_status(s);
-
-                /* Is checksum offload enabled? */
-                if (FIELD_EX32(s->regs[R_DMACFG], DMACFG, TX_PBUF_CSUM_OFFLOAD)) {
-                    net_checksum_calculate(s->tx_packet, total_bytes, CSUM_ALL);
-                }
-
-                /* Update MAC statistics */
-                gem_transmit_updatestats(s, s->tx_packet, total_bytes);
-
-                /* Send the packet somewhere */
-                if (s->phy_loop || FIELD_EX32(s->regs[R_NWCTRL], NWCTRL,
-                                              LOOPBACK_LOCAL)) {
-                    qemu_receive_packet(qemu_get_queue(s->nic), s->tx_packet,
-                                        total_bytes);
-                } else {
-                    qemu_send_packet(qemu_get_queue(s->nic), s->tx_packet,
-                                     total_bytes);
-                }
-
-                /* Prepare for next packet */
-                p = s->tx_packet;
-                total_bytes = 0;
-            }
-
-            /* read next descriptor */
-            if (tx_desc_get_wrap(desc)) {
-                if (FIELD_EX32(s->regs[R_DMACFG], DMACFG, DMA_ADDR_BUS_WIDTH)) {
-                    packet_desc_addr = s->regs[R_TBQPH];
-                    packet_desc_addr <<= 32;
-                } else {
-                    packet_desc_addr = 0;
-                }
-                packet_desc_addr |= gem_get_tx_queue_base_addr(s, q);
-            } else {
-                packet_desc_addr += 4 * gem_get_desc_len(s, false);
-            }
-            DB_PRINT("read descriptor 0x%" HWADDR_PRIx "\n", packet_desc_addr);
-            address_space_read(&s->dma_as, packet_desc_addr,
-                               MEMTXATTRS_UNSPECIFIED, desc,
-                               sizeof(uint32_t) * gem_get_desc_len(s, false));
+    for (int q = s->num_priority_queues - 1; q >= 0; q--) {
+        if (!gem_transmit_queue(s, q, &budget)) {
+            /* a ring the hardware never finishes must not hold the CPU */
+            s->tx_pending = true;
+            qemu_bh_schedule(s->tx_bh);
+            return;
         }
+    }
+}
 
-        if (tx_desc_get_used(desc)) {
-            s->regs[R_TXSTATUS] |= R_TXSTATUS_USED_BIT_READ_MASK;
-            /* IRQ TXUSED is defined only for queue 0 */
-            if (q == 0) {
-                gem_set_isr(s, 0, R_ISR_TX_USED_MASK);
-            }
-            gem_update_int_status(s);
-        }
+static void gem_tx_bh(void *opaque)
+{
+    CadenceGEMState *s = opaque;
+
+    /* a stopped machine keeps tx_pending: gem_vm_state_change goes on */
+    if (s->tx_pending && runstate_is_running()) {
+        gem_transmit(s);
+    }
+}
+
+static void gem_vm_state_change(void *opaque, bool running, RunState state)
+{
+    CadenceGEMState *s = opaque;
+
+    if (running && s->tx_pending) {
+        qemu_bh_schedule(s->tx_bh);
     }
 }
 
@@ -1477,10 +1737,13 @@ static void gem_reset(DeviceState *d)
     s->regs[R_TXPARTIALSF] = 0x000003ff;
     s->regs[R_RXPARTIALSF] = 0x000003ff;
     s->regs[R_MODID] = s->revision;
-    s->regs[R_DESCONF] = 0x02D00111;
-    s->regs[R_DESCONF2] = 0x2ab10000 | s->jumbo_max_len;
-    s->regs[R_DESCONF5] = 0x002f2045;
-    s->regs[R_DESCONF6] = R_DESCONF6_DMA_ADDR_64B_MASK;
+    s->regs[R_DESCONF] = s->dcfg1;
+    /* the low bits are the largest jumbo frame, unless the board says */
+    s->regs[R_DESCONF2] = s->dcfg2 & 0xffff ? s->dcfg2
+                          : s->dcfg2 | s->jumbo_max_len;
+    s->regs[R_DESCONF5] = s->dcfg5;
+    s->regs[R_DESCONF6] = s->dcfg6;
+    s->regs[R_DESCONF10] = s->dcfg10;
     s->regs[R_INT_Q1_MASK] = 0x00000CE6;
     s->regs[R_JUMBO_MAX_LEN] = s->jumbo_max_len;
 
@@ -1498,7 +1761,16 @@ static void gem_reset(DeviceState *d)
         s->sar_active[i] = false;
     }
 
+    /* the ring positions go with the queue base registers */
+    memset(s->rx_desc_addr, 0, sizeof(s->rx_desc_addr));
+    memset(s->tx_desc_addr, 0, sizeof(s->tx_desc_addr));
+    memset(s->rx_desc, 0, sizeof(s->rx_desc));
+
     gem_phy_reset(s);
+    bcm54213pe_reset(&s->bcm_phy);
+    memset(&s->tsu, 0, sizeof(s->tsu));
+    s->tx_pending = false;
+    s->phy_loop = 0;
 
     gem_update_int_status(s);
 }
@@ -1537,6 +1809,31 @@ static void gem_phy_write(CadenceGEMState *s, unsigned reg_num, uint16_t val)
     s->phy_regs[reg_num] = val;
 }
 
+static void gem_bcm_phy_access(CadenceGEMState *s, uint32_t val,
+                               unsigned reg_num)
+{
+    bool cable = !qemu_get_queue(s->nic)->link_down;
+
+    if (FIELD_EX32(val, PHYMNTNC, OP) == MDIO_OP_READ) {
+        s->regs[R_PHYMNTNC] =
+            FIELD_DP32(val, PHYMNTNC, DATA,
+                       bcm54213pe_read(&s->bcm_phy, reg_num, cable));
+    } else if (FIELD_EX32(val, PHYMNTNC, OP) == MDIO_OP_WRITE) {
+        bcm54213pe_write(&s->bcm_phy, reg_num, val);
+        s->phy_loop = bcm54213pe_loopback(&s->bcm_phy);
+    }
+}
+
+static void gem_phy_reset_line(void *opaque, int line, int level)
+{
+    CadenceGEMState *s = opaque;
+
+    bcm54213pe_set_held(&s->bcm_phy, level);
+    if (level) {
+        s->phy_loop = 0;
+    }
+}
+
 static void gem_handle_phy_access(CadenceGEMState *s)
 {
     uint32_t val = s->regs[R_PHYMNTNC];
@@ -1553,6 +1850,11 @@ static void gem_handle_phy_access(CadenceGEMState *s)
     }
 
     reg_num = FIELD_EX32(val, PHYMNTNC, REG_ADDR);
+
+    if (s->phy_id == BCM54213PE_ID) {
+        gem_bcm_phy_access(s, val, reg_num);
+        return;
+    }
 
     switch (FIELD_EX32(val, PHYMNTNC, OP)) {
     case MDIO_OP_READ:
@@ -1579,8 +1881,17 @@ static uint64_t gem_read(void *opaque, hwaddr offset, unsigned size)
     uint32_t retval;
     s = opaque;
 
+    if (s->tsu_clk_hz && cadence_gem_tsu_covers(offset)) {
+        return cadence_gem_tsu_read(&s->tsu, offset, s->tsu_clk_hz);
+    }
+
     offset >>= 2;
     retval = s->regs[offset];
+    if (s->queue_pointer_readback && offset == R_TXQBASE) {
+        retval = s->tx_desc_addr[0];
+    } else if (s->queue_pointer_readback && offset == R_RXQBASE) {
+        retval = s->rx_desc_addr[0];
+    }
 
     DB_PRINT("offset: 0x%04x read: 0x%08x\n", (unsigned)offset*4, retval);
 
@@ -1614,6 +1925,10 @@ static void gem_write(void *opaque, hwaddr offset, uint64_t val,
     int i;
 
     DB_PRINT("offset: 0x%04x write: 0x%08x ", (unsigned)offset, (unsigned)val);
+    if (s->tsu_clk_hz && cadence_gem_tsu_covers(offset)) {
+        cadence_gem_tsu_write(&s->tsu, offset, val, s->tsu_clk_hz);
+        return;
+    }
     offset >>= 2;
 
     /* Squash bits which are read only in write value */
@@ -1665,11 +1980,16 @@ static void gem_write(void *opaque, hwaddr offset, uint64_t val,
         s->tx_desc_addr[offset - R_TRANSMIT_Q1_PTR + 1] = val;
         break;
     case R_RXSTATUS:
+    case R_ISR:
         gem_update_int_status(s);
         break;
     case R_IER:
         s->regs[R_IMR] &= ~val;
         gem_update_int_status(s);
+        /* the driver unmasks after it has refilled the ring */
+        if (s->rx_descriptor_retry) {
+            qemu_flush_queued_packets(qemu_get_queue(s->nic));
+        }
         break;
     case R_JUMBO_MAX_LEN:
         s->regs[R_JUMBO_MAX_LEN] = val & MAX_JUMBO_FRAME_SIZE_MASK;
@@ -1718,6 +2038,7 @@ static void gem_set_link(NetClientState *nc)
 
     DB_PRINT("\n");
     phy_update_link(s);
+    bcm54213pe_link_changed(&s->bcm_phy, nc->link_down);
     gem_update_int_status(s);
 }
 
@@ -1757,6 +2078,12 @@ static void gem_realize(DeviceState *dev, Error **errp)
     }
 
     gem_init_register_masks(s);
+    if (s->phy_id && s->phy_id != BCM54213PE_ID) {
+        error_setg(errp, "no PHY model with ID 0x%" PRIx32, s->phy_id);
+        return;
+    }
+    s->tx_bh = qemu_bh_new_guarded(gem_tx_bh, s, &dev->mem_reentrancy_guard);
+    qemu_add_vm_change_state_handler(gem_vm_state_change, s);
     qemu_macaddr_default_if_unset(&s->conf.macaddr);
 
     s->nic = qemu_new_nic(&net_gem_info, &s->conf,
@@ -1781,7 +2108,65 @@ static void gem_init(Object *obj)
                           "enet", sizeof(s->regs));
 
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
+    /* holds the PHY in reset while high */
+    qdev_init_gpio_in_named(dev, gem_phy_reset_line, "phy-reset", 1);
 }
+
+static bool gem_bcm_phy_needed(void *opaque)
+{
+    CadenceGEMState *s = opaque;
+
+    return s->phy_id == BCM54213PE_ID;
+}
+
+static const VMStateDescription vmstate_gem_bcm_phy = {
+    .name = "cadence_gem/bcm54213pe",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = gem_bcm_phy_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(bcm_phy, CadenceGEMState, 1, vmstate_bcm54213pe,
+                       BCM54213PEState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool gem_tsu_needed(void *opaque)
+{
+    CadenceGEMState *s = opaque;
+
+    return s->tsu_clk_hz;
+}
+
+static const VMStateDescription vmstate_gem_tsu = {
+    .name = "cadence_gem/tsu",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = gem_tsu_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(tsu, CadenceGEMState, 1, vmstate_cadence_gem_tsu,
+                       CadenceGEMTSU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool gem_tx_pending_needed(void *opaque)
+{
+    CadenceGEMState *s = opaque;
+
+    return s->tx_pending;
+}
+
+static const VMStateDescription vmstate_gem_tx_pending = {
+    .name = "cadence_gem/tx-pending",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = gem_tx_pending_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(tx_pending, CadenceGEMState),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_cadence_gem = {
     .name = "cadence_gem",
@@ -1797,6 +2182,12 @@ static const VMStateDescription vmstate_cadence_gem = {
                              MAX_PRIORITY_QUEUES),
         VMSTATE_BOOL_ARRAY(sar_active, CadenceGEMState, 4),
         VMSTATE_END_OF_LIST(),
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_gem_bcm_phy,
+        &vmstate_gem_tsu,
+        &vmstate_gem_tx_pending,
+        NULL
     }
 };
 
@@ -1815,6 +2206,24 @@ static const Property gem_properties[] = {
                        jumbo_max_len, 10240),
     DEFINE_PROP_LINK("dma", CadenceGEMState, dma_mr,
                      TYPE_MEMORY_REGION, MemoryRegion *),
+    DEFINE_PROP_UINT32("phy-id", CadenceGEMState, phy_id, 0),
+    DEFINE_PROP_UINT32("dcfg1", CadenceGEMState, dcfg1, GEM_DCFG1_VALUE),
+    DEFINE_PROP_UINT32("dcfg2", CadenceGEMState, dcfg2, GEM_DCFG2_VALUE),
+    DEFINE_PROP_UINT32("dcfg5", CadenceGEMState, dcfg5, GEM_DCFG5_VALUE),
+    DEFINE_PROP_UINT32("dcfg6", CadenceGEMState, dcfg6,
+                       R_DESCONF6_DMA_ADDR_64B_MASK),
+    DEFINE_PROP_UINT32("dcfg10", CadenceGEMState, dcfg10, 0),
+    DEFINE_PROP_UINT32("tsu-clk-frequency", CadenceGEMState, tsu_clk_hz, 0),
+    DEFINE_PROP_BOOL("irq-clear-on-write", CadenceGEMState,
+                     irq_clear_on_write, false),
+    DEFINE_PROP_BOOL("queue-pointer-readback", CadenceGEMState,
+                     queue_pointer_readback, false),
+    DEFINE_PROP_BOOL("rx-descriptor-retry", CadenceGEMState,
+                     rx_descriptor_retry, false),
+    DEFINE_PROP_BOOL("checksum-offload", CadenceGEMState,
+                     checksum_offload, false),
+    DEFINE_PROP_BOOL("tx-length-14bit", CadenceGEMState,
+                     tx_length_14bit, false),
 };
 
 static void gem_class_init(ObjectClass *klass, void *data)

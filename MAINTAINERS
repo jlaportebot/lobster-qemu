@@ -918,6 +918,8 @@ F: include/hw/*/bcm2712*
 F: include/hw/misc/rp1.h
 F: tests/qtest/bcm2712-*
 F: tests/qtest/rp1-*
+F: hw/net/bcm54213pe.c
+F: include/hw/net/bcm54213pe.h
 F: tests/functional/test_arm_raspi2.py
 F: tests/functional/test_aarch64_raspi3.py
 F: tests/functional/test_aarch64_raspi4.py
