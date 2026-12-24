@@ -92,6 +92,7 @@ system_ss.add(when: 'CONFIG_RASPI', if_true: files(
   'bcm2712_avs.c',
   'bcm2712_rescal.c',
   'bcm2712_iommu.c',
+  'bcm2712_reset.c',
   'bcm2835_thermal.c',
   'bcm2835_cprman.c',
   'bcm2835_powermgt.c',
