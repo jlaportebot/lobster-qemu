@@ -19,6 +19,10 @@ class PublishRules(unittest.TestCase):
         jobs.append(job("macos-arm64 (retry)", "success"))
         self.assertEqual(p.platform_state(jobs, "macos-arm64"), p.GREEN)
 
+    def test_a_test_run_takes_no_real_name(self):
+        self.assertEqual(p.pin_tag("test", "abcdef0123"), "qemu-test-abcdef0")
+        self.assertEqual(p.pin_tag("rolling", "abcdef0123"), "qemu-abcdef0")
+
     def test_failure_blocks_everything(self):
         with self.assertRaises(SystemExit):
             p.plan({"linux-x86_64": p.GREEN, "macos-arm64": p.FAILED}, {}, Path("."),

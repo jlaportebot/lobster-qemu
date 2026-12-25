@@ -201,7 +201,8 @@ jobs:
     needs: [linux, macos, macos-retry, windows]
     runs-on: ubuntu-24.04
     # lobster/main pushes (rolling pre-release) and lobster-v* tags (release)
-    # publish. ci/** pushes only write VERSIONS.json, to prove the logic.
+    # publish. ci/publish publishes under qemu-test names, to prove the logic;
+    # other ci/** pushes only write VERSIONS.json.
     if: >-
       !cancelled() && github.event_name == 'push'
     permissions:
@@ -223,6 +224,7 @@ jobs:
           case "$GITHUB_REF" in
             refs/heads/lobster/main) mode=rolling; tag=qemu-nightly ;;
             refs/tags/lobster-v*) mode=release; tag=$GITHUB_REF_NAME ;;
+            refs/heads/ci/publish) mode=test; tag=qemu-test ;;
             *) mode=dry-run; tag=qemu-nightly ;;
           esac
           python3 .github/scripts/publish.py publish "$tag" "$mode" archives

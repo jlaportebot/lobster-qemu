@@ -2,7 +2,7 @@
 """Decide per platform what a lobster-build run may publish, and publish it.
 
     publish.py no-runner <platform>
-    publish.py publish <tag> <rolling|release|dry-run> <dir-with-archives>
+    publish.py publish <tag> <rolling|release|test|dry-run> <dir-with-archives>
 
 A green platform is published with this commit. A platform whose jobs never got
 a runner keeps the archive of the last release and VERSIONS.json says so. A
@@ -136,6 +136,11 @@ def release(tag, assets, commit, body, prerelease):
        "--title", f"LobsterOS QEMU ({tag}, {commit[:SHORT]})", "--notes", body, *assets)
 
 
+def pin_tag(mode, commit):
+    """The per-commit release; a test run never takes a real one's name."""
+    return f"{'qemu-test' if mode == 'test' else 'qemu'}-{commit[:SHORT]}"
+
+
 def publish(tag, mode, directory):
     commit = os.environ["GITHUB_SHA"]
     jobs = run_jobs()
@@ -154,8 +159,8 @@ def publish(tag, mode, directory):
         return
     # The release named after the commit is what installers pin; a later run of
     # the same commit completes it.
-    release(f"qemu-{commit[:SHORT]}", assets, commit, body, prerelease=True)
-    release(tag, assets, commit, body, prerelease=mode == "rolling")
+    release(pin_tag(mode, commit), assets, commit, body, prerelease=True)
+    release(tag, assets, commit, body, prerelease=mode != "release")
 
 
 def main(argv):
