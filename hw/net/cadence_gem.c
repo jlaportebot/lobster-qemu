@@ -1150,19 +1150,12 @@ typedef struct GEMSegment {
     bool is_ipv4;
 } GEMSegment;
 
-/* 1: found; 0: nothing the hardware checks; -1: a bad IPv4 header */
-static int gem_find_segment(const uint8_t *buf, size_t size, GEMSegment *seg)
+/* Read the addresses, protocol and extent from the IP header at l3 */
+static bool gem_parse_ip(const uint8_t *buf, size_t size, size_t l3,
+                         GEMSegment *seg)
 {
-    size_t l3 = ETH_HLEN;
-    uint16_t type;
+    uint16_t type = lduw_be_p(buf + l3 - 2);
 
-    if (size >= l3 + 4 && lduw_be_p(buf + 12) == ETH_P_VLAN) {
-        l3 += 4;
-    }
-    if (size < l3 + 20) {
-        return 0;
-    }
-    type = lduw_be_p(buf + l3 - 2);
     seg->is_ipv4 = type == ETH_P_IP;
     if (seg->is_ipv4) {
         seg->start = l3 + (buf[l3] & 0xf) * 4;
@@ -1177,9 +1170,20 @@ static int gem_find_segment(const uint8_t *buf, size_t size, GEMSegment *seg)
         seg->addrs_len = 32;
         seg->proto = buf[l3 + 6];
     } else {
-        return 0;
+        return false;
     }
-    if (seg->start < l3 + 20 || seg->end < seg->start || seg->end > size) {
+    return seg->start >= l3 + 20 && seg->end >= seg->start && seg->end <= size;
+}
+
+/* 1: found; 0: nothing the hardware checks; -1: a bad IPv4 header */
+static int gem_find_segment(const uint8_t *buf, size_t size, GEMSegment *seg)
+{
+    size_t l3 = ETH_HLEN;
+
+    if (size >= l3 + 4 && lduw_be_p(buf + 12) == ETH_P_VLAN) {
+        l3 += 4;
+    }
+    if (size < l3 + 20 || !gem_parse_ip(buf, size, l3, seg)) {
         return 0;
     }
     if (seg->is_ipv4 &&
