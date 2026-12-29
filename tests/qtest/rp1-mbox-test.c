@@ -48,10 +48,8 @@ static void test_firmware(void)
     g_assert_cmphex(qtest_readl(qts, EVENTS), ==, 0);
     g_assert_cmphex(qtest_readl(qts, IRQ_STATUS), ==, 0);
 
-    g_assert_cmpuint(request(qts, GET_FEATURE, &fourcc, 1), ==, 8);
     /* no PIO: the driver must not offer a device that cannot work */
-    g_assert_cmpuint(qtest_readl(qts, SHMEM + 4), ==, 0);
-    g_assert_cmpuint(qtest_readl(qts, SHMEM + 8), ==, 0);
+    g_assert_cmpint((int32_t)request(qts, GET_FEATURE, &fourcc, 1), <, 0);
 
     /* an operation it does not know is refused, not faked */
     g_assert_cmpint((int32_t)request(qts, 0x1234, NULL, 0), <, 0);

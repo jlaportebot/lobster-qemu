@@ -87,6 +87,8 @@ RP1_CHECKS = (
      r" BCM2712 PCIe Bridge \[14e4:2712\] \(rev 30\)\s*\n"
      r"0002:01:00\.0 Ethernet controller \[0200\]: Raspberry Pi Ltd"
      r" RP1 PCIe 2\.0 South Bridge \[1de4:0001\]\s*\Z"),
+    ("C no /dev/pio0: PIO is not modelled", "ls /dev/pio0 2>&1",
+     r"No such file"),
     ("C the firmware mailbox of RP1 took interrupts",
      "grep rp1_irq_chip /proc/interrupts",
      r"(?m)^\s*\d+:(\s+\d+){0,3}\s+[1-9]\d*\b.*rp1_irq_chip\s+58 Level"),
@@ -410,6 +412,11 @@ def command(guest, line, seconds):
     return int(match.group(1)), output.replace("\r", "")
 
 
+def without_journal(output):
+    """The journal, forwarded to the console, can cut into any output."""
+    return re.sub(r"(?m)\[ *\d+\.\d+\] \S+\[\d+\]: .*\n", "", clean(output))
+
+
 def check(results, name, passed):
     print(f"{'PASS' if passed else 'FAIL'} {name}", flush=True)
     results.append(passed)
@@ -465,14 +472,15 @@ def check_rp1(guest, options, results):
     for name, line, pattern in RP1_CHECKS:
         status, output = command(guest, line, options.timeout)
         print(f"--- $ {line} (status {status})\n{output}", flush=True)
-        check(results, name, bool(re.search(pattern, clean(output))))
+        check(results, name,
+              bool(re.search(pattern, without_journal(output))))
 
 
 def check_network(guest, options, results):
     def run(line):
         status, output = command(guest, line, options.timeout)
         print(f"--- $ {line[:100]} (status {status})\n{output}", flush=True)
-        return clean(output)
+        return without_journal(output)
 
     # emulation is slow: less data, a shorter run
     size, seconds = (1 << 30, 60) if options.accel == "kvm" else (64 << 20, 20)

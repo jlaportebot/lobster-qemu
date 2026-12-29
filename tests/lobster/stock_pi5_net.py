@@ -145,6 +145,7 @@ def check_transfers(run, check, results, size, seconds):
     listener = socket.create_server(("127.0.0.1", 0))
     threading.Thread(target=serve, args=(listener,), daemon=True).start()
     port = listener.getsockname()[1]
+    run("command -v iperf3 || echo the image has no iperf3")
     script = base64.b64encode(GUEST_SCRIPT.encode()).decode()
     run(f"echo {script} | base64 -d > netxfer.py")
     for way in ("up", "down"):
@@ -152,7 +153,7 @@ def check_transfers(run, check, results, size, seconds):
         check(results, f"{way}load of {size >> 20} MiB or more for {seconds} s "
               "arrives intact", bool(re.search(r"XFER .* same\s*$", output)))
     listener.close()
-    output = run("sudo dmesg | grep -ciE 'transmit queue|NETDEV WATCHDOG|"
+    output = run("dmesg | grep -ciE 'transmit queue|NETDEV WATCHDOG|"
                  "tx.timeout|link is down'; ip -s link show eth0")
     # the one "Link is Down" is the pulled cable
     check(results, "no transmit timeout", output.split()[:1] in (["0"], ["1"])

@@ -1607,6 +1607,16 @@ static void gem_finish_frame(CadenceGEMState *s, int q, hwaddr last_addr,
     gem_send_frame(s, len, last[1]);
 }
 
+static void gem_tx_used_bit(CadenceGEMState *s, int q)
+{
+    s->regs[R_TXSTATUS] |= R_TXSTATUS_USED_BIT_READ_MASK;
+    /* IRQ TXUSED is defined only for queue 0 */
+    if (q == 0) {
+        gem_set_isr(s, 0, R_ISR_TX_USED_MASK);
+    }
+    gem_update_int_status(s);
+}
+
 /*
  * Handle the descriptors of one queue which the hardware owns.  False: the
  * budget ran out between two frames and the rest has to wait.
@@ -1644,13 +1654,7 @@ static bool gem_transmit_queue(CadenceGEMState *s, int q, int *budget)
             return true;
         }
     }
-
-    s->regs[R_TXSTATUS] |= R_TXSTATUS_USED_BIT_READ_MASK;
-    /* IRQ TXUSED is defined only for queue 0 */
-    if (q == 0) {
-        gem_set_isr(s, 0, R_ISR_TX_USED_MASK);
-    }
-    gem_update_int_status(s);
+    gem_tx_used_bit(s, q);
     return true;
 }
 

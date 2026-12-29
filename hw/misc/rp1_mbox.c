@@ -46,10 +46,8 @@ static int rp1_firmware_request(uint32_t op, uint32_t *reply)
         reply[0] = cpu_to_le32(VERSION_MARK);
         return VERSION_WORDS * 4;
     case GET_FEATURE:
-        /* operation base and count: none */
-        reply[0] = 0;
-        reply[1] = 0;
-        return 8;
+        /* no features modelled: refuse instead of offering a dead /dev/pio0 */
+        return -EOPNOTSUPP;
     default:
         qemu_log_mask(LOG_UNIMP, "rp1-mbox: firmware operation 0x%x\n", op);
         return -ENOSYS;
