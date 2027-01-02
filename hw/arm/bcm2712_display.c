@@ -167,6 +167,9 @@ bool bcm2712_display_realize(BCMSocPeripheralBaseState *s_base,
         if (!sysbus_realize_and_unref(hvs, errp)) {
             return false;
         }
+        if (!BCM2712_PERIPHERALS(s_base)->lobster_compat) {
+            qemu_console_make_default(BCM2712_HVS(hvs_dev)->con);
+        }
         memory_region_add_subregion_overlap(peri, HVS_OFF,
                                             sysbus_mmio_get_region(hvs, 0), 1);
     }

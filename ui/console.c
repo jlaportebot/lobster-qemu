@@ -1245,6 +1245,21 @@ QemuConsole *qemu_console_lookup_default(void)
     return QTAILQ_FIRST(&consoles);
 }
 
+void qemu_console_make_default(QemuConsole *con)
+{
+    QemuConsole *c;
+    int i = 0;
+
+    if (!con || QTAILQ_FIRST(&consoles) == con) {
+        return;
+    }
+    QTAILQ_REMOVE(&consoles, con, next);
+    QTAILQ_INSERT_HEAD(&consoles, con, next);
+    QTAILQ_FOREACH(c, &consoles, next) {
+        c->index = i++;
+    }
+}
+
 QemuConsole *qemu_console_lookup_by_index(unsigned int index)
 {
     QemuConsole *con;

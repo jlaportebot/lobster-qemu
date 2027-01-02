@@ -130,23 +130,23 @@ static void test_iommu_and_hvs_dlist(void)
     g_assert_cmphex(readl(IOMMU_PT_ADDR), ==, 0x00100u);
     g_assert_cmphex(readl(IOMMU_CTRL), ==, 1u);
 
-    /* Write a 9-word VC6 SCALER6 display list with RGB565 and XRGB8888 (fmt 7) */
+    /* 9-word VC6 SCALER6 display list: RGB565 and XRGB8888 (fmt 7) */
     /* Plane 0: RGB565 (fmt 4), VALID | UNITY at (0,0) 4x4 */
     uint32_t p0_ctl0 = (1u << 30) | (1u << 15) | 4u;
     writel(HVS_BASE + 0x4000, p0_ctl0);
     writel(HVS_BASE + 0x4004, 0x00000000u); /* pos0 */
-    writel(HVS_BASE + 0x4008, (1u << 30) | (0xffu << 4)); /* ctl2 ALPHA_MODE_FIXED */
+    writel(HVS_BASE + 0x4008, (1u << 30) | (0xffu << 4)); /* ALPHA_MODE_FIXED */
     writel(HVS_BASE + 0x400c, (3u << 16) | 3u); /* pos2 src 4x4 */
     writel(HVS_BASE + 0x4010, 0xc0c0c0c0u); /* pos3 context */
     writel(HVS_BASE + 0x4014, 0x00u); /* ptr0 hi */
     writel(HVS_BASE + 0x4018, 0x00102000u); /* ptr1 lo */
     writel(HVS_BASE + 0x401c, 8u); /* pitch */
 
-    /* Plane 1: XRGB8888 via fmt 7 (RGBA8888) + ORDERRGBA=2 (ARGB) + ALPHA_MODE=1 */
+    /* Plane 1: XRGB8888 via fmt 7, ORDERRGBA=2 (ARGB), ALPHA_MODE_FIXED */
     uint32_t p1_ctl0 = (1u << 30) | (1u << 15) | (2u << 13) | 7u;
     writel(HVS_BASE + 0x4020, p1_ctl0);
     writel(HVS_BASE + 0x4024, (1u << 16) | 1u); /* pos0 (1,1) */
-    writel(HVS_BASE + 0x4028, (1u << 30) | (0xffu << 4)); /* ctl2 ALPHA_MODE_FIXED */
+    writel(HVS_BASE + 0x4028, (1u << 30) | (0xffu << 4)); /* ALPHA_MODE_FIXED */
     writel(HVS_BASE + 0x402c, (1u << 16) | 1u); /* pos2 src 2x2 */
     writel(HVS_BASE + 0x4030, 0xc0c0c0c0u); /* pos3 context */
     writel(HVS_BASE + 0x4034, 0x00u); /* ptr0 hi */
