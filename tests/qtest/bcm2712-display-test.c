@@ -19,6 +19,7 @@
 #define I2C_DDC0_BASE    0x107d508200ULL
 #define PV0_BASE         0x107c410000ULL
 #define HVS_BASE         0x107c580000ULL
+#define DVP_BASE         0x107c700000ULL
 #define HDMI0_BASE       0x107c701400ULL
 #define HDMI1_BASE       0x107c706400ULL
 
@@ -101,6 +102,49 @@ static void test_pixelvalve_and_hvs(void)
     g_assert_cmphex(readl(HDMI1_BASE) & 1u, ==, 0u);
 }
 
+static void test_dvp_regs(void)
+{
+    writel(DVP_BASE + 0x00, 0x00000003u);
+    g_assert_cmphex(readl(DVP_BASE + 0x00), ==, 0x00000003u);
+    writel(DVP_BASE + 0x04, 0x00000006u);
+    g_assert_cmphex(readl(DVP_BASE + 0x04), ==, 0x00000006u);
+}
+
+static void test_iommu_and_hvs_dlist(void)
+{
+    /* Program a 2-page scattered PTE table in guest RAM at 0x00100000 */
+    writel(0x00100000ULL, (1u << 31) | 0x00000102u); /* IOVA 0 -> PA 0x102000 */
+    writel(0x00100004ULL, (1u << 31) | 0x00000105u); /* IOVA 1 -> PA 0x105000 */
+    writel(IOMMU_PT_ADDR, 0x00100u);
+    writel(IOMMU_CTRL, 1u);
+    g_assert_cmphex(readl(IOMMU_PT_ADDR), ==, 0x00100u);
+    g_assert_cmphex(readl(IOMMU_CTRL), ==, 1u);
+
+    /* Write a 2-plane gen-6 display list into HVS dlist RAM */
+    /* Plane 0: opaque XRGB8888 (fmt 11) at (0,0) 4x4 */
+    writel(HVS_BASE + 0x4000, (1u << 30) | (0xffu << 20) | 11u);
+    writel(HVS_BASE + 0x4004, 0x00000000u);
+    writel(HVS_BASE + 0x4008, (3u << 16) | 3u);
+    writel(HVS_BASE + 0x400c, 0x00102000u);
+    writel(HVS_BASE + 0x4010, 16u);
+    writel(HVS_BASE + 0x4014, 0u);
+    writel(HVS_BASE + 0x4018, 0u);
+    /* Plane 1: semi-transparent ARGB8888 (fmt 10, alpha 0x80) at (1,1) 2x2 */
+    writel(HVS_BASE + 0x401c, (1u << 30) | (0x80u << 20) | 10u);
+    writel(HVS_BASE + 0x4020, (1u << 16) | 1u);
+    writel(HVS_BASE + 0x4024, (1u << 16) | 1u);
+    writel(HVS_BASE + 0x4028, 0x00105000u);
+    writel(HVS_BASE + 0x402c, 8u);
+    writel(HVS_BASE + 0x4030, 0u);
+    writel(HVS_BASE + 0x4034, 0u);
+    /* End marker */
+    writel(HVS_BASE + 0x4038, 0x80000000u);
+
+    g_assert_cmphex(readl(HVS_BASE + 0x4000), ==, (1u << 30) | (0xffu << 20) | 11u);
+    g_assert_cmphex(readl(HVS_BASE + 0x401c), ==, (1u << 30) | (0x80u << 20) | 10u);
+    g_assert_cmphex(readl(HVS_BASE + 0x4038), ==, 0x80000000u);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -111,6 +155,9 @@ int main(int argc, char **argv)
     qtest_add_func("/bcm2712-display/l2-intcs", test_l2_intcs);
     qtest_add_func("/bcm2712-display/i2c-ddc-edid", test_i2c_ddc_edid);
     qtest_add_func("/bcm2712-display/pv-hvs-hdmi", test_pixelvalve_and_hvs);
+    qtest_add_func("/bcm2712-display/dvp-regs", test_dvp_regs);
+    qtest_add_func("/bcm2712-display/iommu-and-hvs-dlist",
+                   test_iommu_and_hvs_dlist);
     ret = g_test_run();
     qtest_end();
     return ret;

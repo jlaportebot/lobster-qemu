@@ -28,6 +28,7 @@
 #define MOPLET_OFF    0x0501000
 #define L2_DISP_OFF   0x0502000
 #define HVS_OFF       0x0580000
+#define DVP_OFF       0x0700000
 #define I2C_DDC0_OFF  0x1508200
 #define I2C_DDC1_OFF  0x1508280
 #define L2_I2C_OFF    0x1508380
@@ -49,6 +50,37 @@ static const hwaddr hdmi1_bases[BCM2712_HDMI_NUM_RANGES] = {
     0x0706400, 0x0706000, 0x0706d00, 0x0707000, 0x0708800,
     0x0709000, 0x0700180, 0x1511000, 0x0720000,
 };
+
+static uint32_t dvp_regs[4];
+
+static uint64_t bcm2711_dvp_read(void *opaque, hwaddr offset, unsigned size)
+{
+    return offset < 0x10 ? dvp_regs[offset / 4] : 0;
+}
+
+static void bcm2711_dvp_write(void *opaque, hwaddr offset, uint64_t val,
+                              unsigned size)
+{
+    if (offset < 0x10) {
+        dvp_regs[offset / 4] = val;
+    }
+}
+
+static const MemoryRegionOps bcm2711_dvp_ops = {
+    .read = bcm2711_dvp_read,
+    .write = bcm2711_dvp_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void map_dvp(MemoryRegion *peri)
+{
+    MemoryRegion *mr = g_new0(MemoryRegion, 1);
+
+    memory_region_init_io(mr, NULL, &bcm2711_dvp_ops, NULL,
+                          "brcm2711-dvp", 0x10);
+    memory_region_add_subregion_overlap(peri, DVP_OFF, mr, 1);
+}
 
 static SysBusDevice *map_disp_dev(MemoryRegion *peri, const char *type,
                                   hwaddr off, Error **errp)
@@ -142,6 +174,7 @@ bool bcm2712_display_realize(BCMSocPeripheralBaseState *s_base, Error **errp)
     sysbus_connect_irq(hvs, 1, qdev_get_gpio_in(DEVICE(l2_disp), 9));
     sysbus_connect_irq(hvs, 2, qdev_get_gpio_in(DEVICE(l2_disp), 16));
 
+    map_dvp(peri);
     return map_hdmi(peri, l2_hdmi, hdmi0_bases, h0_irqs, true, errp) &&
            map_hdmi(peri, l2_hdmi, hdmi1_bases, h1_irqs, false, errp);
 }
