@@ -14,41 +14,104 @@
 #define IOMMU_DEBUG_INFO (IOMMU_HVS_BASE + 0x38)
 #define IOMMU_DEBUG_VAL  0x20804774u
 
+#define L2_DISP_BASE     0x107c502000ULL
+#define L2_I2C_BASE      0x107d508380ULL
+#define I2C_DDC0_BASE    0x107d508200ULL
+#define PV0_BASE         0x107c410000ULL
+#define HVS_BASE         0x107c580000ULL
+#define HDMI0_BASE       0x107c701400ULL
+#define HDMI1_BASE       0x107c706400ULL
+
 static void test_iommu_regs(void)
 {
-    qtest_start("-machine raspi5b");
-
     g_assert_cmphex(readl(IOMMU_DEBUG_INFO), ==, IOMMU_DEBUG_VAL);
-
-    /* DEBUG_INFO is read-only */
     writel(IOMMU_DEBUG_INFO, 0xdeadbeefu);
     g_assert_cmphex(readl(IOMMU_DEBUG_INFO), ==, IOMMU_DEBUG_VAL);
 
-    /* PT_ADDR stores page-table base in 4 KiB page units */
     writel(IOMMU_PT_ADDR, 0x12345u);
     g_assert_cmphex(readl(IOMMU_PT_ADDR), ==, 0x12345u);
 
-    /* CTRL sticky/clear bits self-clear */
     writel(IOMMU_CTRL, (1u << 27) | (1u << 20) | (1u << 12) |
                        (1u << 3) | (1u << 2) | 1u);
     g_assert_cmphex(readl(IOMMU_CTRL), ==, 1u);
 
-    /* SHOOT_DOWN request/busy bits self-clear */
     writel(IOMMU_SHOOT_DOWN, (1u << 31) | (1u << 30) | 0x55u);
     g_assert_cmphex(readl(IOMMU_SHOOT_DOWN), ==, 0x55u);
 
-    /* Reset restores defaults */
     qtest_system_reset(global_qtest);
     g_assert_cmphex(readl(IOMMU_CTRL), ==, 0u);
     g_assert_cmphex(readl(IOMMU_PT_ADDR), ==, 0u);
     g_assert_cmphex(readl(IOMMU_DEBUG_INFO), ==, IOMMU_DEBUG_VAL);
+}
 
-    qtest_end();
+static void test_l2_intcs(void)
+{
+    /* Standard 6-register L2 (disp) */
+    g_assert_cmphex(readl(L2_DISP_BASE + 0x0c), ==, 0xffffffffu);
+    writel(L2_DISP_BASE + 0x14, 0x00000004u); /* mask_clear */
+    g_assert_cmphex(readl(L2_DISP_BASE + 0x0c), ==, 0xfffffffbu);
+    writel(L2_DISP_BASE + 0x04, 0x00000004u); /* set */
+    g_assert_cmphex(readl(L2_DISP_BASE + 0x00), ==, 0x00000004u);
+    writel(L2_DISP_BASE + 0x08, 0x00000004u); /* clear */
+    g_assert_cmphex(readl(L2_DISP_BASE + 0x00), ==, 0x00000000u);
+
+    /* Compact 4-register L2 (7271) */
+    g_assert_cmphex(readl(L2_I2C_BASE + 0x08), ==, 0xffffffffu);
+    writel(L2_I2C_BASE + 0x08, 0xfffffffdu);
+    g_assert_cmphex(readl(L2_I2C_BASE + 0x08), ==, 0xfffffffdu);
+    writel(L2_I2C_BASE + 0x0c, 0x00000002u);
+    g_assert_cmphex(readl(L2_I2C_BASE + 0x08), ==, 0xffffffffu);
+}
+
+static void test_i2c_ddc_edid(void)
+{
+    uint32_t w0, w1;
+
+    /* Read 8 bytes from EDID ROM at 0x50, offset 0x00 */
+    writel(I2C_DDC0_BASE + 0x00, 0x50); /* CHIP_ENABLE = 0x50 */
+    writel(I2C_DDC0_BASE + 0x04, 0x00); /* DATA_IN0 = offset 0x00 */
+    writel(I2C_DDC0_BASE + 0x24, 8);    /* CNT_REG = 8 bytes */
+    writel(I2C_DDC0_BASE + 0x28, 2);    /* CTL_REG = WR_RD */
+    writel(I2C_DDC0_BASE + 0x2c, 1);    /* IIC_ENABLE = EN */
+
+    w0 = readl(I2C_DDC0_BASE + 0x30);
+    w1 = readl(I2C_DDC0_BASE + 0x34);
+    g_assert_cmphex(w0, ==, 0xffffff00u);
+    g_assert_cmphex(w1, ==, 0x00ffffffu);
+}
+
+static void test_pixelvalve_and_hvs(void)
+{
+    writel(PV0_BASE + 0x10, (160u << 16) | 1920u);
+    g_assert_cmphex(readl(PV0_BASE + 0x30), ==, 1920u);
+    writel(PV0_BASE + 0x24, 1u << 2);
+    writel(PV0_BASE + 0x00, 1u);
+    g_assert_cmphex(readl(PV0_BASE + 0x00), ==, 1u);
+    writel(PV0_BASE + 0x00, 0u);
+
+    writel(HVS_BASE + 0x0020, 0x10);
+    g_assert_cmphex(readl(HVS_BASE + 0x0020), ==, 0x10);
+    writel(HVS_BASE + 0x0030, 0x00112233u);
+    g_assert_cmphex(readl(HVS_BASE + 0x0030), ==, 0x00112233u);
+    writel(HVS_BASE + 0x4000, 0x80000000u);
+    g_assert_cmphex(readl(HVS_BASE + 0x4000), ==, 0x80000000u);
+
+    /* HDMI-0 connected bit set; HDMI-1 disconnected */
+    g_assert_cmphex(readl(HDMI0_BASE) & 1u, ==, 1u);
+    g_assert_cmphex(readl(HDMI1_BASE) & 1u, ==, 0u);
 }
 
 int main(int argc, char **argv)
 {
+    int ret;
+
     g_test_init(&argc, &argv, NULL);
+    qtest_start("-machine raspi5b");
     qtest_add_func("/bcm2712-display/iommu-regs", test_iommu_regs);
-    return g_test_run();
+    qtest_add_func("/bcm2712-display/l2-intcs", test_l2_intcs);
+    qtest_add_func("/bcm2712-display/i2c-ddc-edid", test_i2c_ddc_edid);
+    qtest_add_func("/bcm2712-display/pv-hvs-hdmi", test_pixelvalve_and_hvs);
+    ret = g_test_run();
+    qtest_end();
+    return ret;
 }
