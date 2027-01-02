@@ -317,7 +317,7 @@ static void rp1_init_usb(RP1State *s)
         usb->id = g_strdup_printf("rp1-usb%d", i);
         DEVICE(&s->usb[i].sysbus_xhci)->id = g_strdup_printf("rp1-xhci%d", i);
         xhci_core = DEVICE(&s->usb[i].sysbus_xhci.xhci);
-        qdev_prop_set_uint32(xhci_core, "p2", 1);
+        qdev_prop_set_uint32(xhci_core, "p2", 2);
         qdev_prop_set_uint32(xhci_core, "p3", 1);
         qdev_prop_set_uint32(usb, "intrs", 1);
     }

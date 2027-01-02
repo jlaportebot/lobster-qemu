@@ -30,8 +30,8 @@ static void check_controller(QTestState *qts, uint64_t base)
     /* xHCI CAPLENGTH non-zero, HCIVERSION 1.00 (0x0100) */
     g_assert_cmpuint(cap & 0xff, >, 0);
     g_assert_cmphex(cap >> 16, ==, 0x0100);
-    /* 1x USB2 + 1x USB3 root port per controller */
-    g_assert_cmpuint(max_ports, ==, 2);
+    /* 2x USB2 + 1x USB3 root port per controller (real Pi 5 topology) */
+    g_assert_cmpuint(max_ports, ==, 3);
     /* DWC3 core ID and host mode (mode == 1) */
     g_assert_cmphex(snpsid, !=, 0);
     g_assert_cmpuint(hwparams0 & 0x7, ==, 1);
