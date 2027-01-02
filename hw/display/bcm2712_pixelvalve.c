@@ -27,7 +27,8 @@
 
 #define PV_CONTROL_EN       (1u << 0)
 #define PV_CONTROL_FIFO_CLR (1u << 1)
-#define PV_INT_VFP_START    (1u << 2)
+#define PV_INT_VFP_START    (1u << 7)
+#define PV_INT_VFP_END      (1u << 8)
 #define PV_DEFAULT_PERIOD_NS (16666667LL) /* ~60 Hz */
 
 static void pv_update_irq(BCM2712PixelValveState *s)

@@ -17,12 +17,21 @@
 
 #define SCALER6_DISPCTRL    0x0000
 #define SCALER6_DISPSTAT    0x0004
+#define SCALER6_DISP0_BASE  0x0030
+#define SCALER6_DISP_STRIDE 0x0020
+#define SCALER6_DISPX_CTRL0 0x0000
+#define SCALER6_DISPX_CTRL1 0x0004
+#define SCALER6_DISPX_BGND  0x0008
+#define SCALER6_DISPX_LPTRS 0x000c
+#define SCALER6_DISPX_STAT  0x0014
+#define SCALER6_DISPX_DL    0x0018
+#define SCALER6_DISPX_RUN   0x001c
+#define SCALER6_DISPX_CTRL0_ENB    (1u << 31)
+#define SCALER6_DISPX_CTRL0_FWIDTH(v) (((v) >> 16) & 0x1fffu)
+#define SCALER6_DISPX_CTRL0_LINES(v)  ((v) & 0x1fffu)
 #define SCALER6_DISPLIST0   0x0020
 #define SCALER6_DISPLIST1   0x0024
 #define SCALER6_DISPLIST2   0x0028
-#define SCALER6_DISPBKGND0  0x0030
-#define SCALER6_DISPBKGND1  0x0034
-#define SCALER6_DISPBKGND2  0x0038
 
 #define SCALER6_CTL0_END    (1u << 31)
 #define SCALER6_CTL0_VALID  (1u << 30)
@@ -234,6 +243,55 @@ static void hvs_update_display(void *opaque)
     hvs_render_channel(s, 0, fb);
     s->dirty = false;
     dpy_gfx_update_full(s->con);
+    qemu_irq_pulse(s->eof_irq[0]);
+}
+
+static uint64_t hvs_read_disp_ch(BCM2712HVSState *s, int ch, hwaddr off)
+{
+    switch (off) {
+    case SCALER6_DISPX_CTRL0:
+        return s->dispctrl;
+    case SCALER6_DISPX_BGND:
+        return s->disp_bkgnd[ch];
+    case SCALER6_DISPX_LPTRS:
+    case SCALER6_DISPX_DL:
+        return s->disp_list_x[ch];
+    case SCALER6_DISPX_STAT:
+        return s->dispstat;
+    default:
+        return 0;
+    }
+}
+
+static void hvs_write_disp_ch(BCM2712HVSState *s, int ch, hwaddr off,
+                              uint32_t v)
+{
+    switch (off) {
+    case SCALER6_DISPX_CTRL0: {
+        uint32_t w = SCALER6_DISPX_CTRL0_FWIDTH(v);
+        uint32_t h = SCALER6_DISPX_CTRL0_LINES(v);
+        s->dispctrl = v;
+        if ((v & SCALER6_DISPX_CTRL0_ENB) && w > 0 && h > 0) {
+            qemu_console_resize(s->con, w, h);
+        }
+        s->dirty = true;
+        break;
+    }
+    case SCALER6_DISPX_BGND:
+        s->disp_bkgnd[ch] = v;
+        s->dirty = true;
+        break;
+    case SCALER6_DISPX_LPTRS:
+    case SCALER6_DISPX_DL:
+        s->disp_list_x[ch] = v & 0xfffu;
+        s->dirty = true;
+        break;
+    case SCALER6_DISPX_STAT:
+        s->dispstat &= ~v;
+        break;
+    default:
+        break;
+    }
 }
 
 static uint64_t bcm2712_hvs_read(void *opaque, hwaddr offset, unsigned size)
@@ -244,6 +302,12 @@ static uint64_t bcm2712_hvs_read(void *opaque, hwaddr offset, unsigned size)
         offset < BCM2712_HVS_DLIST_OFF + sizeof(s->dlist)) {
         return s->dlist[(offset - BCM2712_HVS_DLIST_OFF) / 4];
     }
+    if (offset >= SCALER6_DISP0_BASE &&
+        offset < SCALER6_DISP0_BASE + BCM2712_HVS_NUM_CH * SCALER6_DISP_STRIDE) {
+        hwaddr rel = offset - SCALER6_DISP0_BASE;
+        return hvs_read_disp_ch(s, rel / SCALER6_DISP_STRIDE,
+                                rel % SCALER6_DISP_STRIDE);
+    }
     switch (offset) {
     case SCALER6_DISPCTRL:
         return s->dispctrl;
@@ -251,8 +315,6 @@ static uint64_t bcm2712_hvs_read(void *opaque, hwaddr offset, unsigned size)
         return s->dispstat;
     case SCALER6_DISPLIST0 ... SCALER6_DISPLIST2:
         return s->disp_list_x[(offset - SCALER6_DISPLIST0) / 4];
-    case SCALER6_DISPBKGND0 ... SCALER6_DISPBKGND2:
-        return s->disp_bkgnd[(offset - SCALER6_DISPBKGND0) / 4];
     default:
         return 0;
     }
@@ -270,6 +332,13 @@ static void bcm2712_hvs_write(void *opaque, hwaddr offset, uint64_t val,
         s->dirty = true;
         return;
     }
+    if (offset >= SCALER6_DISP0_BASE &&
+        offset < SCALER6_DISP0_BASE + BCM2712_HVS_NUM_CH * SCALER6_DISP_STRIDE) {
+        hwaddr rel = offset - SCALER6_DISP0_BASE;
+        hvs_write_disp_ch(s, rel / SCALER6_DISP_STRIDE,
+                          rel % SCALER6_DISP_STRIDE, v);
+        return;
+    }
     switch (offset) {
     case SCALER6_DISPCTRL:
         s->dispctrl = v;
@@ -280,10 +349,6 @@ static void bcm2712_hvs_write(void *opaque, hwaddr offset, uint64_t val,
         break;
     case SCALER6_DISPLIST0 ... SCALER6_DISPLIST2:
         s->disp_list_x[(offset - SCALER6_DISPLIST0) / 4] = v;
-        s->dirty = true;
-        break;
-    case SCALER6_DISPBKGND0 ... SCALER6_DISPBKGND2:
-        s->disp_bkgnd[(offset - SCALER6_DISPBKGND0) / 4] = v;
         s->dirty = true;
         break;
     default:
