@@ -22,7 +22,8 @@ static uint64_t bcm2712_v3d_read(void *opaque, hwaddr offset, unsigned size)
 
     switch (offset) {
     case V3D_IDENT0:
-        val = s->ident0 ? s->ident0 : 0x02443356; /* V3D 4.3 */
+        /* Honest refusal: no V3D 3D hardware is emulated. */
+        val = s->ident0;
         break;
     case V3D_IDENT1:
         val = s->ident1 ? s->ident1 : 0x00000000;
