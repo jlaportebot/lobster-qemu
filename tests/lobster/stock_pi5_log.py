@@ -38,6 +38,8 @@ KNOWN = (
     (r"(pispbe|rpi-hevc-dec) \S+: (error -ENOENT: Failed to (get clock|probe "
      r"hardware)|probe with driver \S+ failed with error -2)$",
      "no ISP and no HEVC decoder"),
+    (r"rp1-pio 1f00178000\.pio: probe with driver rp1-pio failed with error -95",
+     "PIO is not modelled"),
     (r"hci_uart_bcm serial0-0: supply v(bat|ddio) not found, using dummy",
      "no supply for it in the official tree"),
     (r"Bluetooth: hci0: (command 0x[0-9a-f]+ tx timeout|BCM: (failed to write "
