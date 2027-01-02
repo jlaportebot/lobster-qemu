@@ -368,6 +368,9 @@ config RASPI
     select USB_DWC2
     select BCM2835_SPI
     select BCM2835_I2C
+    select PCI_EXPRESS
+    select CADENCE
+    select PCIE_PORT
 
 config STM32F100_SOC
     bool

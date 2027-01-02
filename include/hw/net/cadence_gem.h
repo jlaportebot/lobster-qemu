@@ -31,6 +31,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(CadenceGEMState, CADENCE_GEM)
 
 #include "net/net.h"
 #include "hw/sysbus.h"
+#include "hw/net/bcm54213pe.h"
+#include "hw/net/cadence_gem_tsu.h"
 
 #define CADENCE_GEM_MAXREG        (0x00000800 / 4) /* Last valid GEM address */
 
@@ -92,6 +94,25 @@ struct CadenceGEMState {
     uint32_t rx_desc[MAX_PRIORITY_QUEUES][DESC_MAX_NUM_WORDS];
 
     bool sar_active[4];
+
+    /*
+     * Behaviour that boards other than the Raspberry Pi 5 leave off.  A
+     * phy_id of BCM54213PE_ID replaces the built-in PHY; a tsu_clk_hz makes
+     * the 1588 timer run.
+     */
+    uint32_t phy_id;
+    uint32_t dcfg1, dcfg2, dcfg5, dcfg6, dcfg10;
+    uint32_t tsu_clk_hz;
+    bool irq_clear_on_write;
+    bool queue_pointer_readback;
+    bool rx_descriptor_retry;
+    bool checksum_offload;
+    bool tx_length_14bit;
+
+    BCM54213PEState bcm_phy;
+    CadenceGEMTSU tsu;
+    QEMUBH *tx_bh;
+    bool tx_pending;        /* the transmitter stopped to let others run */
 };
 
 #endif
