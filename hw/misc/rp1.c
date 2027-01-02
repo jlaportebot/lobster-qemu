@@ -291,7 +291,7 @@ static bool rp1_realize_usb(RP1State *s, Error **errp)
         DeviceState *usb = DEVICE(&s->usb[i]);
         SysBusDevice *xhci = SYS_BUS_DEVICE(&s->usb[i].sysbus_xhci);
 
-        object_property_set_link(OBJECT(usb), "dma",
+        object_property_set_link(OBJECT(xhci), "dma",
                                  OBJECT(&d->bus_master_container_region),
                                  &error_abort);
         if (!sysbus_realize(SYS_BUS_DEVICE(usb), errp)) {
@@ -309,12 +309,14 @@ static void rp1_init_usb(RP1State *s)
 {
     for (int i = 0; i < RP1_NUM_USB; i++) {
         DeviceState *usb;
+        DeviceState *xhci_core;
 
         object_initialize_child(OBJECT(s), "usb[*]", &s->usb[i],
                                 TYPE_USB_DWC3);
         usb = DEVICE(&s->usb[i]);
-        qdev_prop_set_uint32(usb, "p2", 1);
-        qdev_prop_set_uint32(usb, "p3", 1);
+        xhci_core = DEVICE(&s->usb[i].sysbus_xhci.xhci);
+        qdev_prop_set_uint32(xhci_core, "p2", 1);
+        qdev_prop_set_uint32(xhci_core, "p3", 1);
         qdev_prop_set_uint32(usb, "intrs", 1);
     }
 }
