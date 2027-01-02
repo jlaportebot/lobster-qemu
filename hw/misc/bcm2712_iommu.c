@@ -19,7 +19,13 @@
 #define R_SHOOT_DOWN   (0x18 / 4)
 #define R_BYPASS_START (0x1c / 4)
 #define R_BYPASS_END   (0x20 / 4)
+#define R_MISC         (0x24 / 4)
 #define R_DEBUG_INFO   (0x38 / 4)
+
+#define BYPASS_ENABLE       (1u << 31)
+#define MISC_SINGLE_TABLE   (1u << 31)
+#define L1_SHIFT            22
+#define L2_INDEX_MASK       0x3ffu
 
 /* MMU_CTRL enable bit */
 #define CTRL_EN             (1u << 0)
@@ -47,12 +53,15 @@
 
 static bool bcm2712_iommu_in_bypass(BCM2712IOMMUState *s, hwaddr addr)
 {
-    uint64_t start = (uint64_t)s->regs[R_BYPASS_START]
-                     << BCM2712_IOMMU_PAGE_SHIFT;
-    uint64_t end = (uint64_t)s->regs[R_BYPASS_END]
-                   << BCM2712_IOMMU_PAGE_SHIFT;
+    uint32_t raw_start = s->regs[R_BYPASS_START];
+    uint32_t raw_end = s->regs[R_BYPASS_END];
+    uint64_t start = (uint64_t)(raw_start & 0x3fffffffu) << L1_SHIFT;
+    uint64_t end = (uint64_t)(raw_end & 0x3fffffffu) << L1_SHIFT;
 
-    return end > start && addr >= start && addr < end;
+    if ((raw_end & BYPASS_ENABLE) && addr < end) {
+        return !(raw_start & BYPASS_ENABLE) || addr >= start;
+    }
+    return false;
 }
 
 static IOMMUTLBEntry bcm2712_iommu_make_identity(hwaddr addr)
@@ -86,7 +95,27 @@ static IOMMUTLBEntry bcm2712_iommu_translate(IOMMUMemoryRegion *mr,
         return entry;
     }
 
-    pte_addr = pt_base + ((addr >> BCM2712_IOMMU_PAGE_SHIFT) * sizeof(pte));
+    if (s->regs[R_MISC] & MISC_SINGLE_TABLE) {
+        pte_addr = pt_base + ((addr >> BCM2712_IOMMU_PAGE_SHIFT) * sizeof(pte));
+    } else {
+        uint64_t l1_addr = (uint64_t)(s->regs[R_PT_ADDR] + (addr >> L1_SHIFT))
+                           << BCM2712_IOMMU_PAGE_SHIFT;
+        uint32_t l1_pte = address_space_ldl_le(target_as, l1_addr,
+                                               MEMTXATTRS_UNSPECIFIED, &res);
+        if (res != MEMTX_OK || !(l1_pte & BCM2712_IOMMU_PTE_VALID)) {
+            return (IOMMUTLBEntry) {
+                .target_as = target_as,
+                .iova = addr & ~BCM2712_IOMMU_PAGE_MASK,
+                .translated_addr = 0,
+                .addr_mask = BCM2712_IOMMU_PAGE_MASK,
+                .perm = IOMMU_NONE,
+            };
+        }
+        pte_addr = ((uint64_t)(l1_pte & BCM2712_IOMMU_PTE_PPN_MASK)
+                    << BCM2712_IOMMU_PAGE_SHIFT) +
+                   (((addr >> BCM2712_IOMMU_PAGE_SHIFT) & L2_INDEX_MASK) *
+                    sizeof(pte));
+    }
     pte = address_space_ldl_le(target_as, pte_addr, MEMTXATTRS_UNSPECIFIED,
                                &res);
     if (res != MEMTX_OK || !(pte & BCM2712_IOMMU_PTE_VALID)) {
