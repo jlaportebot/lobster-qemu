@@ -562,6 +562,9 @@ static char *usb_get_dev_path(DeviceState *qdev)
     DeviceState *hcd = qdev->parent_bus->parent;
     char *id = qdev_get_dev_path(hcd);
 
+    if (!id && hcd->id) {
+        id = g_strdup(hcd->id);
+    }
     if (id) {
         char *ret = g_strdup_printf("%s/%s", id, dev->port->path);
         g_free(id);

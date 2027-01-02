@@ -26,6 +26,7 @@
 #include "hw/arm/bcm2712.h"
 #include "hw/char/pl011.h"
 #include "chardev/char-fe.h"
+#include "hw/usb.h"
 #include "system/system.h"
 #include "system/kvm.h"
 #include "target/arm/cpu-qom.h"
@@ -628,6 +629,17 @@ static void raspi5b_machine_init(MachineState *machine)
     if (s->lobster_compat) {
         raspi5_create_lobster_devices(s, machine);
         raspi5_write_baremetal_stub(&s_base->binfo);
+    } else if (machine_usb(machine) && defaults_enabled() &&
+               graphic_width && graphic_height) {
+        DeviceState *xhci = qdev_find_recursive(sysbus_get_default(),
+                                                "rp1-xhci0");
+        if (xhci) {
+            USBBus *bus = USB_BUS(qdev_get_child_bus(xhci, "rp1-xhci0.0"));
+            if (bus) {
+                usb_create_simple(bus, "usb-kbd");
+                usb_create_simple(bus, "usb-tablet");
+            }
+        }
     }
 }
 

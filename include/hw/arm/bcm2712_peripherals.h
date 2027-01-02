@@ -205,6 +205,9 @@ struct BCM2712PeripheralState {
     /* DMA remap region */
     MemoryRegion dma_remap_mr;
 
+    /* true for lobster-compat=on (realizes legacy invented xhci) */
+    bool lobster_compat;
+
     /* HDMI controllers - DISABLED */
     // BCM2712HDMIState hdmi0;
     // MemoryRegion hdmi0_mr;

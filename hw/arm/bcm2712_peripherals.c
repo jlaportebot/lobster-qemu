@@ -120,10 +120,7 @@ static void bcm2712_peripherals_init(Object *obj)
                        GENET_SIZE);
 #endif
 
-    /* XHCI USB 3.0 controller - ENABLED for USB mouse/keyboard */
-    object_initialize_child(obj, "xhci", &s->xhci, TYPE_XHCI_SYSBUS);
-    memory_region_init(&s->xhci_mr, OBJECT(&s->xhci), "xhci",
-                       XHCI_SIZE);
+    /* Legacy XHCI USB 3.0 controller is initialized in realize for compat */
 
 /* PCIe controllers (3 lanes on Pi 5) - BCM PCIe controllers - DISABLED for now */
 #if 0
@@ -303,12 +300,19 @@ static void bcm2712_peripherals_realize(DeviceState *dev, Error **errp)
                                 sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->genet), 0));
 #endif
 
-    /* XHCI USB 3.0 controller - ENABLED for USB mouse/keyboard */
-    if (!sysbus_realize(SYS_BUS_DEVICE(&s->xhci), errp)) {
-        return;
+    /* Legacy XHCI USB 3.0 controller: only for lobster-compat=on */
+    if (s->lobster_compat) {
+        object_initialize_child(OBJECT(dev), "xhci", &s->xhci,
+                                TYPE_XHCI_SYSBUS);
+        memory_region_init(&s->xhci_mr, OBJECT(&s->xhci), "xhci",
+                           XHCI_SIZE);
+        if (!sysbus_realize(SYS_BUS_DEVICE(&s->xhci), errp)) {
+            return;
+        }
+        memory_region_add_subregion(&s_base->peri_mr, XHCI_BASE_OFFSET,
+                                    sysbus_mmio_get_region(
+                                        SYS_BUS_DEVICE(&s->xhci), 0));
     }
-    memory_region_add_subregion(&s_base->peri_mr, XHCI_BASE_OFFSET,
-                                sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->xhci), 0));
 
     /* PCIe controllers (3 lanes on Pi 5) - BCM PCIe controllers - DISABLED for now */
 #if 0
@@ -577,6 +581,11 @@ static void bcm2712_peripherals_realize(DeviceState *dev, Error **errp)
                                         &s->dma_remap_mr, -1);
 }
 
+static const Property bcm2712_peripherals_props[] = {
+    DEFINE_PROP_BOOL("lobster-compat", BCM2712PeripheralState,
+                     lobster_compat, true),
+};
+
 static void bcm2712_peripherals_class_init(ObjectClass *oc, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
@@ -586,6 +595,7 @@ static void bcm2712_peripherals_class_init(ObjectClass *oc, void *data)
     bc->peri_size = 0x10000000;  /* 256MB peripheral space */
     bc_base->peri_size = 0x10000000;
     dc->realize = bcm2712_peripherals_realize;
+    device_class_set_props(dc, bcm2712_peripherals_props);
 }
 
 static const TypeInfo bcm2712_peripherals_type_info = {
