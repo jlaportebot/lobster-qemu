@@ -274,8 +274,8 @@ static void hvs_write_disp_ch(BCM2712HVSState *s, int ch, hwaddr off,
 {
     switch (off) {
     case SCALER6_DISPX_CTRL0: {
-        uint32_t w = SCALER6_DISPX_CTRL0_FWIDTH(v);
-        uint32_t h = SCALER6_DISPX_CTRL0_LINES(v);
+        uint32_t w = SCALER6_DISPX_CTRL0_FWIDTH(v) + 1;
+        uint32_t h = SCALER6_DISPX_CTRL0_LINES(v) + 1;
         s->dispctrl = v;
         if ((v & SCALER6_DISPX_CTRL0_ENB) && w > 0 && h > 0) {
             qemu_console_resize(s->con, w, h);

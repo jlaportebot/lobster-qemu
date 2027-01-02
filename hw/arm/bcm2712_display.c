@@ -158,6 +158,7 @@ bool bcm2712_display_realize(BCMSocPeripheralBaseState *s_base,
     moplet = map_disp_dev(peri, "bcm2712-moplet", MOPLET_OFF, errp);
     {
         DeviceState *hvs_dev = qdev_new(TYPE_BCM2712_HVS);
+        hvs_dev->id = g_strdup("bcm2712-hvs");
         hvs = SYS_BUS_DEVICE(hvs_dev);
         if (hvs_dma_mr) {
             object_property_set_link(OBJECT(hvs_dev), "dma-mr",
