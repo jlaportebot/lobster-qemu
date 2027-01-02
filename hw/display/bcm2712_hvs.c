@@ -333,7 +333,12 @@ static uint64_t bcm2712_hvs_read(void *opaque, hwaddr offset, unsigned size)
     case SCALER6_DISPCTRL:
         return s->dispctrl;
     case SCALER6_DISPSTAT:
-        return s->dispstat;
+        return BCM2712_HVS_DLIST_WORDS;
+    case 0x0008:
+    case 0x000c:
+    case 0x0010:
+    case 0x0014:
+        return 0x00001000u;
     case SCALER6_DISPLIST0 ... SCALER6_DISPLIST2:
         return s->disp_list_x[(offset - SCALER6_DISPLIST0) / 4];
     default:
