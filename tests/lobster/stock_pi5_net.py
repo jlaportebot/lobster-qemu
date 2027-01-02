@@ -156,9 +156,11 @@ def check_transfers(run, check, results, size, seconds):
     output = run("dmesg | grep -iE 'transmit queue|NETDEV WATCHDOG|"
                  "tx.timeout|link is down' || true; ip -s link show eth0")
     # "Link is Down" is expected from the explicit set_link test above;
-    # Bluetooth hci0 timeouts are unrelated (no Bluetooth chip modelled)
+    # Bluetooth hci0 timeouts are unrelated (no Bluetooth chip modelled);
+    # ignore the echoed shell command line itself.
     bad = [line for line in output.splitlines()
            if "Bluetooth:" not in line
+           and "grep -iE" not in line
            and re.search(r"transmit queue|NETDEV WATCHDOG|tx.timeout",
                          line, re.I)]
     check(results, "no transmit timeout", not bad)
