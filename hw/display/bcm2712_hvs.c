@@ -240,7 +240,7 @@ static void hvs_update_display(void *opaque)
     DisplaySurface *surface = qemu_console_surface(s->con);
     uint32_t *fb;
 
-    if (!s->dirty || !surface) {
+    if ((!s->dirty && !(s->dispctrl & SCALER6_DISPX_CTRL0_ENB)) || !surface) {
         return;
     }
     fb = surface_data(surface);
