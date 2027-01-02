@@ -234,6 +234,7 @@ struct BCM2712PeripheralClass {
 };
 
 bool bcm2712_display_realize(BCMSocPeripheralBaseState *s_base,
-                             DeviceState *gic, Error **errp);
+                             DeviceState *gic, MemoryRegion *hvs_dma_mr,
+                             Error **errp);
 
 #endif /* BCM2712_PERIPHERALS_H */

@@ -119,7 +119,8 @@ static bool map_hdmi(MemoryRegion *peri, SysBusDevice *l2_hdmi,
 }
 
 bool bcm2712_display_realize(BCMSocPeripheralBaseState *s_base,
-                             DeviceState *gic, Error **errp)
+                             DeviceState *gic, MemoryRegion *hvs_dma_mr,
+                             Error **errp)
 {
     static const int h0_irqs[BCM2712_HDMI_NUM_IRQS] = { 1, 2, 3, 7, 8 };
     static const int h1_irqs[BCM2712_HDMI_NUM_IRQS] = { 11, 12, 13, 14, 15 };
@@ -155,7 +156,19 @@ bool bcm2712_display_realize(BCMSocPeripheralBaseState *s_base,
     pv1 = map_disp_dev(peri, TYPE_BCM2712_PIXELVALVE, PV1_OFF, errp);
     mop = map_disp_dev(peri, "bcm2712-mop", MOP_OFF, errp);
     moplet = map_disp_dev(peri, "bcm2712-moplet", MOPLET_OFF, errp);
-    hvs = map_disp_dev(peri, TYPE_BCM2712_HVS, HVS_OFF, errp);
+    {
+        DeviceState *hvs_dev = qdev_new(TYPE_BCM2712_HVS);
+        hvs = SYS_BUS_DEVICE(hvs_dev);
+        if (hvs_dma_mr) {
+            object_property_set_link(OBJECT(hvs_dev), "dma-mr",
+                                     OBJECT(hvs_dma_mr), &error_abort);
+        }
+        if (!sysbus_realize_and_unref(hvs, errp)) {
+            return false;
+        }
+        memory_region_add_subregion_overlap(peri, HVS_OFF,
+                                            sysbus_mmio_get_region(hvs, 0), 1);
+    }
     if (!pv0 || !pv1 || !mop || !moplet || !hvs) {
         return false;
     }
