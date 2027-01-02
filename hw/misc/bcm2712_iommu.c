@@ -97,41 +97,32 @@ static IOMMUTLBEntry bcm2712_iommu_translate(IOMMUMemoryRegion *mr,
 
     if (s->regs[R_MISC] & MISC_SINGLE_TABLE) {
         pte_addr = pt_base + ((addr >> BCM2712_IOMMU_PAGE_SHIFT) * sizeof(pte));
+        pte = address_space_ldl_le(target_as, pte_addr,
+                                   MEMTXATTRS_UNSPECIFIED, &res);
+        if (res != MEMTX_OK || !(pte & BCM2712_IOMMU_PTE_VALID)) {
+            goto fault;
+        }
     } else {
-        uint64_t l1_addr = (uint64_t)(s->regs[R_PT_ADDR] + (addr >> L1_SHIFT))
-                           << BCM2712_IOMMU_PAGE_SHIFT;
+        uint32_t valid_bit = 1u << 28;
+        uint64_t l1_page = (uint64_t)s->regs[R_PT_ADDR] + (addr >> 32);
+        uint64_t l1_addr = (l1_page << BCM2712_IOMMU_PAGE_SHIFT) +
+                           (((addr >> L1_SHIFT) & L2_INDEX_MASK) *
+                            sizeof(pte));
         uint32_t l1_pte = address_space_ldl_le(target_as, l1_addr,
                                                MEMTXATTRS_UNSPECIFIED, &res);
-        if (res != MEMTX_OK || !(l1_pte & BCM2712_IOMMU_PTE_VALID)) {
-            return (IOMMUTLBEntry) {
-                .target_as = target_as,
-                .iova = addr & ~BCM2712_IOMMU_PAGE_MASK,
-                .translated_addr = 0,
-                .addr_mask = BCM2712_IOMMU_PAGE_MASK,
-                .perm = IOMMU_NONE,
-            };
+        if (res != MEMTX_OK || !(l1_pte & valid_bit)) {
+            goto fault;
         }
         pte_addr = ((uint64_t)(l1_pte & BCM2712_IOMMU_PTE_PPN_MASK)
                     << BCM2712_IOMMU_PAGE_SHIFT) +
                    (((addr >> BCM2712_IOMMU_PAGE_SHIFT) & L2_INDEX_MASK) *
                     sizeof(pte));
+        pte = address_space_ldl_le(target_as, pte_addr,
+                                   MEMTXATTRS_UNSPECIFIED, &res);
+        if (res != MEMTX_OK || !(pte & valid_bit)) {
+            goto fault;
+        }
     }
-    pte = address_space_ldl_le(target_as, pte_addr, MEMTXATTRS_UNSPECIFIED,
-                               &res);
-    if (res != MEMTX_OK || !(pte & BCM2712_IOMMU_PTE_VALID)) {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "bcm2712-iommu: fault at iova=0x%" HWADDR_PRIx
-                      " pte_addr=0x%" PRIx64 " pte=0x%08x\n",
-                      addr, pte_addr, pte);
-        return (IOMMUTLBEntry) {
-            .target_as = target_as,
-            .iova = addr & ~BCM2712_IOMMU_PAGE_MASK,
-            .translated_addr = 0,
-            .addr_mask = BCM2712_IOMMU_PAGE_MASK,
-            .perm = IOMMU_NONE,
-        };
-    }
-
     return (IOMMUTLBEntry) {
         .target_as = target_as,
         .iova = addr & ~BCM2712_IOMMU_PAGE_MASK,
@@ -139,6 +130,17 @@ static IOMMUTLBEntry bcm2712_iommu_translate(IOMMUMemoryRegion *mr,
                            << BCM2712_IOMMU_PAGE_SHIFT,
         .addr_mask = BCM2712_IOMMU_PAGE_MASK,
         .perm = IOMMU_RW,
+    };
+
+fault:
+    qemu_log_mask(LOG_GUEST_ERROR,
+                  "bcm2712-iommu: fault at iova=0x%" HWADDR_PRIx "\n", addr);
+    return (IOMMUTLBEntry) {
+        .target_as = target_as,
+        .iova = addr & ~BCM2712_IOMMU_PAGE_MASK,
+        .translated_addr = 0,
+        .addr_mask = BCM2712_IOMMU_PAGE_MASK,
+        .perm = IOMMU_NONE,
     };
 }
 
