@@ -222,7 +222,7 @@ static void bcm2712_iommu_realize(DeviceState *dev, Error **errp)
     if (!cache) {
         memory_region_init_iommu(&s->iommu_mr, sizeof(s->iommu_mr),
                                  TYPE_BCM2712_IOMMU_MR, OBJECT(s),
-                                 "bcm2712-iommu-mr", UINT32_MAX + 1ULL);
+                                 "bcm2712-iommu-mr", 1ULL << 40);
         if (s->downstream) {
             address_space_init(&s->downstream_as, s->downstream,
                                "bcm2712-iommu-downstream");
