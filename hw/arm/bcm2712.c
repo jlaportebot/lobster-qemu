@@ -446,6 +446,8 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     }
 
     /* Realize peripherals container */
+    qdev_prop_set_bit(DEVICE(&s->peripherals), "lobster-compat",
+                      s->lobster_compat);
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->peripherals), errp)) {
         return;
     }
@@ -654,9 +656,11 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
                            qdev_get_gpio_in(gicdev, GIC_SPI_INTERRUPT_EMMC2));
     }
 
-    /* XHCI USB 3.0 controller interrupt - connected to GIC */
-    sysbus_connect_irq(SYS_BUS_DEVICE(&ps->xhci), 0,
-                       qdev_get_gpio_in(gicdev, GIC_SPI_INTERRUPT_XHCI));
+    /* Legacy XHCI USB 3.0 controller: RP1 owns USB when !lobster_compat */
+    if (s->lobster_compat) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ps->xhci), 0,
+                           qdev_get_gpio_in(gicdev, GIC_SPI_INTERRUPT_XHCI));
+    }
 
     /* RP1 UARTs */
     sysbus_connect_irq(SYS_BUS_DEVICE(&ps->rp1.uart0), 0,

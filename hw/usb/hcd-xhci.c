@@ -845,7 +845,17 @@ static void xhci_er_reset(XHCIState *xhci, int v)
 
 static void xhci_run(XHCIState *xhci)
 {
+    int i;
+
     trace_usb_xhci_run();
+    for (i = 0; i < xhci->numintrs; i++) {
+        XHCIInterrupter *intr = &xhci->intr[i];
+
+        if (intr->er_size == 0 && intr->erstsz > 0 &&
+            xhci_addr64(intr->erstba_low, intr->erstba_high) != 0) {
+            xhci_er_reset(xhci, i);
+        }
+    }
     xhci->usbsts &= ~USBSTS_HCH;
     xhci->mfindex_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
@@ -3107,10 +3117,20 @@ static void xhci_runtime_write(void *ptr, hwaddr reg,
         } else {
             intr->erstba_low = val & 0xffffffc0;
         }
+        if (!xhci_running(xhci)) {
+            intr->er_size = 0;
+        } else if (intr->er_size == 0 && intr->erstba_high != 0 &&
+                   intr->erstba_low != 0) {
+            xhci_er_reset(xhci, v);
+        }
         break;
     case 0x14: /* ERSTBA high */
         intr->erstba_high = val;
-        xhci_er_reset(xhci, v);
+        if (!xhci_running(xhci)) {
+            intr->er_size = 0;
+        } else if (intr->erstba_low != 0 || val == 0) {
+            xhci_er_reset(xhci, v);
+        }
         break;
     case 0x18: /* ERDP low */
         if (val & ERDP_EHB) {

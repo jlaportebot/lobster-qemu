@@ -43,6 +43,8 @@
 #define ETH_BASE                0x100000
 #define PCIE_APBS_BASE          0x108000
 #define DMA_BASE                0x188000
+#define USB0_BASE               0x200000
+#define USB_STRIDE              0x100000
 
 /* GPIO 32 resets the PHY; the 1588 timer runs from a 50 MHz clock */
 #define ETH_PHY_RESET_PIN       32
@@ -280,6 +282,48 @@ static void rp1_init_eth(RP1State *s)
     qdev_prop_set_bit(eth, "tx-length-14bit", true);
 }
 
+static bool rp1_realize_usb(RP1State *s, Error **errp)
+{
+    static const int usb_irqs[RP1_NUM_USB] = { RP1_INT_USB0, RP1_INT_USB1 };
+    PCIDevice *d = PCI_DEVICE(s);
+
+    for (int i = 0; i < RP1_NUM_USB; i++) {
+        DeviceState *usb = DEVICE(&s->usb[i]);
+        SysBusDevice *xhci = SYS_BUS_DEVICE(&s->usb[i].sysbus_xhci);
+
+        object_property_set_link(OBJECT(xhci), "dma",
+                                 OBJECT(&d->bus_master_container_region),
+                                 &error_abort);
+        if (!sysbus_realize(SYS_BUS_DEVICE(usb), errp)) {
+            return false;
+        }
+        memory_region_add_subregion(&s->bar1, USB0_BASE + i * USB_STRIDE,
+                                    sysbus_mmio_get_region(SYS_BUS_DEVICE(usb),
+                                                           0));
+        sysbus_connect_irq(xhci, 0, qdev_get_gpio_in(DEVICE(s), usb_irqs[i]));
+    }
+    return true;
+}
+
+static void rp1_init_usb(RP1State *s)
+{
+    for (int i = 0; i < RP1_NUM_USB; i++) {
+        DeviceState *usb;
+        DeviceState *xhci_core;
+
+        object_initialize_child(OBJECT(s), "usb[*]", &s->usb[i],
+                                TYPE_USB_DWC3);
+        usb = DEVICE(&s->usb[i]);
+        usb->id = g_strdup_printf("rp1-usb%d", i);
+        DEVICE(&s->usb[i].sysbus_xhci)->id = g_strdup_printf("rp1-xhci%d", i);
+        xhci_core = DEVICE(&s->usb[i].sysbus_xhci.xhci);
+        qdev_prop_set_uint32(xhci_core, "p2", 2);
+        qdev_prop_set_uint32(xhci_core, "p3", 1);
+        qdev_prop_set_uint32(usb, "intrs", 1);
+        qdev_prop_set_uint32(usb, "slots", 32);
+    }
+}
+
 static bool rp1_realize_children(RP1State *s, Error **errp)
 {
     s->mbox.sram = &s->sram;
@@ -307,7 +351,7 @@ static bool rp1_realize_children(RP1State *s, Error **errp)
             return false;
         }
     }
-    return rp1_realize_eth(s, errp);
+    return rp1_realize_eth(s, errp) && rp1_realize_usb(s, errp);
 }
 
 static void rp1_init_bars(RP1State *s, Error **errp)
@@ -427,6 +471,9 @@ static void rp1_reset(DeviceState *dev)
     for (int i = 0; i < RP1_NUM_UARTS; i++) {
         device_cold_reset(DEVICE(&s->uart[i]));
     }
+    for (int i = 0; i < RP1_NUM_USB; i++) {
+        device_cold_reset(DEVICE(&s->usb[i]));
+    }
     /* every source is quiet now; the PL011 does not say so on reset */
     s->level = 0;
     pcie_cap_deverr_reset(PCI_DEVICE(s));
@@ -446,6 +493,7 @@ static void rp1_init(Object *obj)
         object_initialize_child(obj, "uart[*]", &s->uart[i], TYPE_PL011);
     }
     rp1_init_eth(s);
+    rp1_init_usb(s);
     PCI_DEVICE(obj)->cap_present |= QEMU_PCI_CAP_EXPRESS;
 }
 

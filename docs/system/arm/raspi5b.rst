@@ -66,8 +66,10 @@ and does nothing when used.
      - functional
      - see below
    * - USB
-     - not modelled
-     - its driver fails to probe
+     - functional (qtest verified)
+     - two ``usb_dwc3`` xHCI controllers at BAR1+0x200000 (MSI-X 31) and
+       BAR1+0x300000 (MSI-X 36), each with 2 USB2 and 1 USB3 root port
+       (4x USB2 + 2x USB3 total)
    * - All other peripherals (I2C, SPI, PWM, I2S, camera, display, video)
      - not modelled
      - read as zero; ``-d unimp`` logs the accesses
