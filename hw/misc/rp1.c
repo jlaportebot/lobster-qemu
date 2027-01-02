@@ -320,6 +320,7 @@ static void rp1_init_usb(RP1State *s)
         qdev_prop_set_uint32(xhci_core, "p2", 2);
         qdev_prop_set_uint32(xhci_core, "p3", 1);
         qdev_prop_set_uint32(usb, "intrs", 1);
+        qdev_prop_set_uint32(usb, "slots", 32);
     }
 }
 
