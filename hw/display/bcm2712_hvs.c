@@ -273,7 +273,8 @@ static uint64_t hvs_read_disp_ch(BCM2712HVSState *s, int ch, hwaddr off)
     case SCALER6_DISPX_DL:
         return s->disp_list_x[ch];
     case SCALER6_DISPX_STAT:
-        return s->dispstat;
+        return (s->disp_ctrl0[ch] & SCALER6_DISPX_CTRL0_ENB) ?
+               (s->dispstat | (2u << 13)) : s->dispstat;
     default:
         return 0;
     }
@@ -289,6 +290,7 @@ static void hvs_write_disp_ch(BCM2712HVSState *s, int ch, hwaddr off,
         s->disp_ctrl0[ch] = v;
         if ((v & SCALER6_DISPX_CTRL0_ENB) && w > 0 && h > 0) {
             qemu_console_resize(s->con, w, h);
+            hvs_update_display(s);
         }
         s->dirty = true;
         break;
@@ -301,6 +303,9 @@ static void hvs_write_disp_ch(BCM2712HVSState *s, int ch, hwaddr off,
     case SCALER6_DISPX_DL:
         s->disp_list_x[ch] = v & 0xfffu;
         s->dirty = true;
+        if (s->disp_ctrl0[ch] & SCALER6_DISPX_CTRL0_ENB) {
+            hvs_update_display(s);
+        }
         break;
     case SCALER6_DISPX_STAT:
         s->dispstat &= ~v;
