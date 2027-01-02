@@ -153,11 +153,13 @@ def check_transfers(run, check, results, size, seconds):
         check(results, f"{way}load of {size >> 20} MiB or more for {seconds} s "
               "arrives intact", bool(re.search(r"XFER .* same\s*$", output)))
     listener.close()
-    output = run("dmesg | grep -ciE 'transmit queue|NETDEV WATCHDOG|"
-                 "tx.timeout|link is down'; ip -s link show eth0")
-    # the one "Link is Down" is the pulled cable
-    check(results, "no transmit timeout", output.split()[:1] in (["0"], ["1"])
-          and "transmit queue" not in output)
+    output = run("dmesg | grep -iE 'transmit queue|NETDEV WATCHDOG|"
+                 "tx.timeout|link is down' || true; ip -s link show eth0")
+    # "Link is Down" is expected from the explicit set_link test above
+    bad = [line for line in output.splitlines()
+           if re.search(r"transmit queue|NETDEV WATCHDOG|tx.timeout",
+                        line, re.I)]
+    check(results, "no transmit timeout", not bad)
 
 
 def check_network(work, run, check, results, size, seconds):

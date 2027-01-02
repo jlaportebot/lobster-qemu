@@ -400,6 +400,10 @@ def log_in(guest, password, seconds):
     guest.send("export SYSTEMD_PAGER=cat PAGER=cat; stty cols 200; "
                "bind 'set enable-bracketed-paste off'")
     command(guest, f"echo {password} | sudo -S -p '' true", seconds)
+    command(guest, f"echo {password} | sudo -S -p '' sh -c "
+            f"'echo \"{USER} ALL=(ALL) NOPASSWD: ALL\" > "
+            f"/etc/sudoers.d/{USER} && chmod 440 /etc/sudoers.d/{USER}'",
+            seconds)
 
 
 def command(guest, line, seconds):
