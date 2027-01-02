@@ -104,8 +104,8 @@ static IOMMUTLBEntry bcm2712_iommu_translate(IOMMUMemoryRegion *mr,
         }
     } else {
         uint32_t valid_bit = 1u << 28;
-        uint64_t l1_page = (uint64_t)s->regs[R_PT_ADDR] + (addr >> 32);
-        uint64_t l1_addr = (l1_page << BCM2712_IOMMU_PAGE_SHIFT) +
+        uint32_t l1_page = s->regs[R_PT_ADDR] + (uint32_t)(addr >> 32);
+        uint64_t l1_addr = ((uint64_t)l1_page << BCM2712_IOMMU_PAGE_SHIFT) +
                            (((addr >> L1_SHIFT) & L2_INDEX_MASK) *
                             sizeof(pte));
         uint32_t l1_pte = address_space_ldl_le(target_as, l1_addr,
