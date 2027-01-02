@@ -14,12 +14,15 @@
 #include "hw/pci/pci_device.h"
 #include "hw/char/pl011.h"
 #include "hw/net/cadence_gem.h"
+#include "hw/usb/hcd-dwc3.h"
 #include "qom/object.h"
 
 /* Interrupt sources, which are also the MSI-X vectors */
 #define RP1_INT_IO_BANK0    0
 #define RP1_INT_ETH         6
 #define RP1_INT_UART0       25
+#define RP1_INT_USB0        31
+#define RP1_INT_USB1        36
 #define RP1_INT_DMA         40
 #define RP1_INT_UART1       42
 #define RP1_INT_SYSCFG      58
@@ -132,6 +135,7 @@ struct RP1ADCState {
 OBJECT_DECLARE_SIMPLE_TYPE(RP1State, RP1)
 
 #define RP1_NUM_UARTS 6
+#define RP1_NUM_USB   2
 
 struct RP1State {
     PCIDevice parent_obj;
@@ -150,6 +154,7 @@ struct RP1State {
     RP1ADCState adc;
     PL011State uart[RP1_NUM_UARTS];
     CadenceGEMState eth;
+    USBDWC3 usb[RP1_NUM_USB];
 
     uint32_t msix_cfg[RP1_NUM_IRQS];
     uint64_t level;                 /* interrupt inputs */
