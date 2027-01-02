@@ -43,6 +43,8 @@ typedef struct BCM2712HVSPlane {
     uint64_t addr;
     uint64_t uv_addr;
     uint8_t alpha;
+    uint8_t order_rgba;
+    uint8_t alpha_mode;
     bool hflip;
     bool vflip;
 } BCM2712HVSPlane;

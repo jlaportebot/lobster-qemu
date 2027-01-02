@@ -36,6 +36,15 @@
 #define SCALER6_CTL0_END    (1u << 31)
 #define SCALER6_CTL0_VALID  (1u << 30)
 #define SCALER6_CTL0_UNITY  (1u << 15)
+#define SCALER6_CTL0_ORDERRGBA_SHIFT 13
+#define SCALER6_CTL0_ORDERRGBA_MASK  0x3u
+#define SCALER6_CTL2_ALPHA_MODE_SHIFT 30
+#define SCALER6_CTL2_ALPHA_MODE_MASK  0x3u
+#define SCALER6_ALPHA_MODE_FIXED      1u
+#define SCALER6_ORDER_RGBA            0u
+#define SCALER6_ORDER_BGRA            1u
+#define SCALER6_ORDER_ARGB            2u
+#define SCALER6_ORDER_ABGR            3u
 #define SCALER6_POS0_HFLIP  (1u << 15)
 #define SCALER6_PTR0_VFLIP  (1u << 31)
 
@@ -97,8 +106,30 @@ static uint32_t hvs_fetch_rgb(AddressSpace *as, const BCM2712HVSPlane *p,
     case HVS_FMT_BGRA8888:
         return ((raw & 0xffu) << 24) | ((raw & 0xff00u) << 8) |
                ((raw >> 8) & 0xff00u) | ((raw >> 24) & 0xffu);
-    case HVS_FMT_RGBA8888:
-        return ((raw & 0xffu) << 24) | (raw >> 8);
+    case HVS_FMT_RGBA8888: {
+        uint32_t pixel;
+        switch (p->order_rgba) {
+        case SCALER6_ORDER_BGRA:
+            pixel = ((raw & 0xffu) << 24) | ((raw & 0xff00u) << 8) |
+                    ((raw >> 8) & 0xff00u) | ((raw >> 24) & 0xffu);
+            break;
+        case SCALER6_ORDER_ARGB:
+            pixel = raw;
+            break;
+        case SCALER6_ORDER_ABGR:
+            pixel = (raw & 0xff00ff00u) | ((raw & 0xffu) << 16) |
+                    ((raw >> 16) & 0xffu);
+            break;
+        case SCALER6_ORDER_RGBA:
+        default:
+            pixel = ((raw & 0xffu) << 24) | (raw >> 8);
+            break;
+        }
+        if (p->alpha_mode == SCALER6_ALPHA_MODE_FIXED) {
+            pixel |= 0xff000000u;
+        }
+        return pixel;
+    }
     case HVS_FMT_XRGB2101010: {
         uint32_t r = (raw >> 22) & 0xffu;
         uint32_t g = (raw >> 12) & 0xffu;
@@ -200,6 +231,10 @@ static bool hvs_decode_plane(BCM2712HVSState *s, uint32_t *idx,
     pitch = s->dlist[(*idx)++];
 
     p->fmt = ctl0 & 0x1fu;
+    p->order_rgba = (ctl0 >> SCALER6_CTL0_ORDERRGBA_SHIFT) &
+                    SCALER6_CTL0_ORDERRGBA_MASK;
+    p->alpha_mode = (ctl2 >> SCALER6_CTL2_ALPHA_MODE_SHIFT) &
+                    SCALER6_CTL2_ALPHA_MODE_MASK;
     p->hflip = (pos0 & SCALER6_POS0_HFLIP) != 0;
     p->vflip = (ptr0 & SCALER6_PTR0_VFLIP) != 0;
     p->dst_x = pos0 & 0x1fffu;

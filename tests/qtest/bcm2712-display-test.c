@@ -92,14 +92,24 @@ static void test_pixelvalve_and_hvs(void)
 
     writel(HVS_BASE + 0x0020, 0x10);
     g_assert_cmphex(readl(HVS_BASE + 0x0020), ==, 0x10);
+    /* SCALER6 CXM/LBM/UBM/COB sizes */
+    g_assert_cmphex(readl(HVS_BASE + 0x0008), ==, 0x1000u);
+    g_assert_cmphex(readl(HVS_BASE + 0x000c), ==, 0x1000u);
+    g_assert_cmphex(readl(HVS_BASE + 0x0010), ==, 0x1000u);
+    g_assert_cmphex(readl(HVS_BASE + 0x0014), ==, 0x1000u);
     writel(HVS_BASE + 0x0030, 0x00112233u);
     g_assert_cmphex(readl(HVS_BASE + 0x0030), ==, 0x00112233u);
+    writel(HVS_BASE + 0x003c, 0x10u); /* SCALER6_DISP0_LPTRS */
+    g_assert_cmphex(readl(HVS_BASE + 0x003c), ==, 0x10u);
     writel(HVS_BASE + 0x4000, 0x80000000u);
     g_assert_cmphex(readl(HVS_BASE + 0x4000), ==, 0x80000000u);
 
     /* HDMI-0 connected bit set; HDMI-1 disconnected */
-    g_assert_cmphex(readl(HDMI0_BASE) & 1u, ==, 1u);
-    g_assert_cmphex(readl(HDMI1_BASE) & 1u, ==, 0u);
+    g_assert_cmphex(readl(HDMI0_BASE + 0x1c8) & 1u, ==, 1u);
+    g_assert_cmphex(readl(HDMI1_BASE + 0x1c8) & 1u, ==, 0u);
+    /* HDMI_FIFO_CTL readable/writable */
+    writel(HDMI0_BASE + 0x07c, 0x00000001u);
+    g_assert_cmphex(readl(HDMI0_BASE + 0x07c) & 1u, ==, 1u);
 }
 
 static void test_dvp_regs(void)
@@ -120,29 +130,35 @@ static void test_iommu_and_hvs_dlist(void)
     g_assert_cmphex(readl(IOMMU_PT_ADDR), ==, 0x00100u);
     g_assert_cmphex(readl(IOMMU_CTRL), ==, 1u);
 
-    /* Write a 2-plane gen-6 display list into HVS dlist RAM */
-    /* Plane 0: opaque XRGB8888 (fmt 11) at (0,0) 4x4 */
-    writel(HVS_BASE + 0x4000, (1u << 30) | (0xffu << 20) | 11u);
-    writel(HVS_BASE + 0x4004, 0x00000000u);
-    writel(HVS_BASE + 0x4008, (3u << 16) | 3u);
-    writel(HVS_BASE + 0x400c, 0x00102000u);
-    writel(HVS_BASE + 0x4010, 16u);
-    writel(HVS_BASE + 0x4014, 0u);
-    writel(HVS_BASE + 0x4018, 0u);
-    /* Plane 1: semi-transparent ARGB8888 (fmt 10, alpha 0x80) at (1,1) 2x2 */
-    writel(HVS_BASE + 0x401c, (1u << 30) | (0x80u << 20) | 10u);
-    writel(HVS_BASE + 0x4020, (1u << 16) | 1u);
-    writel(HVS_BASE + 0x4024, (1u << 16) | 1u);
-    writel(HVS_BASE + 0x4028, 0x00105000u);
-    writel(HVS_BASE + 0x402c, 8u);
-    writel(HVS_BASE + 0x4030, 0u);
-    writel(HVS_BASE + 0x4034, 0u);
-    /* End marker */
-    writel(HVS_BASE + 0x4038, 0x80000000u);
+    /* Write a 9-word VC6 SCALER6 display list with RGB565 and XRGB8888 (fmt 7) */
+    /* Plane 0: RGB565 (fmt 4), VALID | UNITY at (0,0) 4x4 */
+    uint32_t p0_ctl0 = (1u << 30) | (1u << 15) | 4u;
+    writel(HVS_BASE + 0x4000, p0_ctl0);
+    writel(HVS_BASE + 0x4004, 0x00000000u); /* pos0 */
+    writel(HVS_BASE + 0x4008, (1u << 30) | (0xffu << 4)); /* ctl2 ALPHA_MODE_FIXED */
+    writel(HVS_BASE + 0x400c, (3u << 16) | 3u); /* pos2 src 4x4 */
+    writel(HVS_BASE + 0x4010, 0xc0c0c0c0u); /* pos3 context */
+    writel(HVS_BASE + 0x4014, 0x00u); /* ptr0 hi */
+    writel(HVS_BASE + 0x4018, 0x00102000u); /* ptr1 lo */
+    writel(HVS_BASE + 0x401c, 8u); /* pitch */
 
-    g_assert_cmphex(readl(HVS_BASE + 0x4000), ==, (1u << 30) | (0xffu << 20) | 11u);
-    g_assert_cmphex(readl(HVS_BASE + 0x401c), ==, (1u << 30) | (0x80u << 20) | 10u);
-    g_assert_cmphex(readl(HVS_BASE + 0x4038), ==, 0x80000000u);
+    /* Plane 1: XRGB8888 via fmt 7 (RGBA8888) + ORDERRGBA=2 (ARGB) + ALPHA_MODE=1 */
+    uint32_t p1_ctl0 = (1u << 30) | (1u << 15) | (2u << 13) | 7u;
+    writel(HVS_BASE + 0x4020, p1_ctl0);
+    writel(HVS_BASE + 0x4024, (1u << 16) | 1u); /* pos0 (1,1) */
+    writel(HVS_BASE + 0x4028, (1u << 30) | (0xffu << 4)); /* ctl2 ALPHA_MODE_FIXED */
+    writel(HVS_BASE + 0x402c, (1u << 16) | 1u); /* pos2 src 2x2 */
+    writel(HVS_BASE + 0x4030, 0xc0c0c0c0u); /* pos3 context */
+    writel(HVS_BASE + 0x4034, 0x00u); /* ptr0 hi */
+    writel(HVS_BASE + 0x4038, 0x00105000u); /* ptr1 lo */
+    writel(HVS_BASE + 0x403c, 8u); /* pitch */
+
+    /* End marker */
+    writel(HVS_BASE + 0x4040, 0x80000000u);
+
+    g_assert_cmphex(readl(HVS_BASE + 0x4000), ==, p0_ctl0);
+    g_assert_cmphex(readl(HVS_BASE + 0x4020), ==, p1_ctl0);
+    g_assert_cmphex(readl(HVS_BASE + 0x4040), ==, 0x80000000u);
 }
 
 int main(int argc, char **argv)
