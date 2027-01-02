@@ -35,11 +35,14 @@ static const char *const hdmi_range_names[BCM2712_HDMI_NUM_RANGES] = {
     "hdmi", "dvp", "phy", "rm", "packet", "metadata", "csc", "cec", "hd",
 };
 
-#define HDMI_HOTPLUG_CONNECTED (1u << 0)
-#define HDMI_PHY_LOCK_BIT      (1u << 2)
-#define HDMI_FIFO_DONE_BIT     (1u << 1)
-#define HDMI_IRQ_HPD_CONN      3
-#define HDMI_IRQ_HPD_REM       4
+#define HDMI_HOTPLUG_OFF        0x1c8
+#define HDMI_HOTPLUG_CONNECTED  (1u << 0)
+#define HDMI_FIFO_DONE_BIT      (1u << 1)
+#define HDMI_PHY_LOCK_BIT       (1u << 2)
+#define HDMI_FIFO_CTL_OFF       0x07c
+#define HDMI_FIFO_RECENTER_DONE (1u << 14)
+#define HDMI_IRQ_HPD_CONN       3
+#define HDMI_IRQ_HPD_REM        4
 
 typedef struct BCM2712HDMIRange {
     BCM2712HDMIState *s;
@@ -48,30 +51,36 @@ typedef struct BCM2712HDMIRange {
 
 static uint64_t bcm2712_hdmi_read(void *opaque, hwaddr offset, unsigned size)
 {
-    BCM2712HDMIState *s = opaque;
+    BCM2712HDMIRange *r = opaque;
+    BCM2712HDMIState *s = r->s;
     uint32_t reg = offset / 4;
 
     if (reg >= BCM2712_HDMI_MAX_REGS) {
         return 0;
     }
-    if (offset == 0x00) {
-        return s->regs[RANGE_HDMI][0] |
+    if (r->idx == RANGE_HDMI &&
+        (offset == 0x00 || offset == HDMI_HOTPLUG_OFF)) {
+        return s->regs[RANGE_HDMI][reg] |
                (s->hpd_connected ? HDMI_HOTPLUG_CONNECTED : 0) |
                HDMI_FIFO_DONE_BIT | HDMI_PHY_LOCK_BIT;
     }
-    return s->regs[RANGE_HDMI][reg];
+    if (r->idx == RANGE_HDMI && offset == HDMI_FIFO_CTL_OFF) {
+        return s->regs[RANGE_HDMI][reg] | HDMI_FIFO_RECENTER_DONE;
+    }
+    return s->regs[r->idx][reg];
 }
 
 static void bcm2712_hdmi_write(void *opaque, hwaddr offset, uint64_t val,
                                unsigned size)
 {
-    BCM2712HDMIState *s = opaque;
+    BCM2712HDMIRange *r = opaque;
+    BCM2712HDMIState *s = r->s;
     uint32_t reg = offset / 4;
 
     if (reg >= BCM2712_HDMI_MAX_REGS) {
         return;
     }
-    s->regs[RANGE_HDMI][reg] = val;
+    s->regs[r->idx][reg] = val;
 }
 
 static const MemoryRegionOps bcm2712_hdmi_ops = {
@@ -98,7 +107,10 @@ static void bcm2712_hdmi_realize(DeviceState *dev, Error **errp)
     int i;
 
     for (i = 0; i < BCM2712_HDMI_NUM_RANGES; i++) {
-        memory_region_init_io(&s->mmio[i], OBJECT(s), &bcm2712_hdmi_ops, s,
+        BCM2712HDMIRange *r = g_new(BCM2712HDMIRange, 1);
+        r->s = s;
+        r->idx = i;
+        memory_region_init_io(&s->mmio[i], OBJECT(s), &bcm2712_hdmi_ops, r,
                               hdmi_range_names[i], hdmi_range_sizes[i]);
         sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->mmio[i]);
     }

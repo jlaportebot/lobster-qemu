@@ -152,12 +152,24 @@ static void bcm2835_property_mbox_push(BCM2835PropertyState *s, uint32_t value)
             resplen = 8;
             break;
 
-        case RPI_FWREQ_GET_CLOCKS:
-            /* TODO: add more clock IDs if needed */
-            stl_le_phys(&s->dma_as, value + 12, 0);
-            stl_le_phys(&s->dma_as, value + 16, RPI_FIRMWARE_ARM_CLK_ID);
-            resplen = 8;
+        case RPI_FWREQ_GET_CLOCKS: {
+            static const uint32_t clk_ids[] = {
+                RPI_FIRMWARE_ARM_CLK_ID,
+                RPI_FIRMWARE_CORE_CLK_ID,
+                0x0d, /* hdmi */
+                0x0e, /* bvb */
+                0x10, /* disp */
+            };
+            uint32_t max_entries = bufsize / 8;
+            uint32_t n = MIN((uint32_t)ARRAY_SIZE(clk_ids), max_entries);
+
+            for (uint32_t i = 0; i < n; i++) {
+                stl_le_phys(&s->dma_as, value + 12 + i * 8, 0);
+                stl_le_phys(&s->dma_as, value + 16 + i * 8, clk_ids[i]);
+            }
+            resplen = n * 8;
             break;
+        }
 
         case RPI_FWREQ_SET_CLOCK_RATE:
         case RPI_FWREQ_SET_MAX_CLOCK_RATE:
