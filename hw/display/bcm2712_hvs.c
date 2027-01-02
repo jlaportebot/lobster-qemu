@@ -35,9 +35,9 @@
 
 #define SCALER6_CTL0_END    (1u << 31)
 #define SCALER6_CTL0_VALID  (1u << 30)
-#define SCALER6_CTL0_UNITY  (1u << 4)
-#define SCALER6_CTL0_HFLIP  (1u << 16)
-#define SCALER6_CTL0_VFLIP  (1u << 15)
+#define SCALER6_CTL0_UNITY  (1u << 15)
+#define SCALER6_POS0_HFLIP  (1u << 15)
+#define SCALER6_PTR0_VFLIP  (1u << 31)
 
 static uint8_t clamp_u8(int v)
 {
@@ -172,40 +172,46 @@ static void hvs_compose_plane(BCM2712HVSState *s, uint32_t *fb,
 static bool hvs_decode_plane(BCM2712HVSState *s, uint32_t *idx,
                              BCM2712HVSPlane *p)
 {
-    uint32_t ctl0, pos0, pos1, ptr0;
+    uint32_t ctl0, pos0, ctl2, pos1, pos2, ptr0, ptr1, pitch;
 
-    if (*idx + 6 >= BCM2712_HVS_DLIST_WORDS) {
+    if (*idx + 9 >= BCM2712_HVS_DLIST_WORDS) {
         qemu_log_mask(LOG_GUEST_ERROR, "bcm2712-hvs: dlist overrun\n");
         return false;
     }
     ctl0 = s->dlist[(*idx)++];
-    if (ctl0 & SCALER6_CTL0_END) {
-        return false;
-    }
-    if (!(ctl0 & SCALER6_CTL0_VALID)) {
+    if ((ctl0 & SCALER6_CTL0_END) || !(ctl0 & SCALER6_CTL0_VALID)) {
         return false;
     }
     pos0 = s->dlist[(*idx)++];
-    pos1 = s->dlist[(*idx)++];
-    ptr0 = s->dlist[(*idx)++];
-    p->pitch = s->dlist[(*idx)++];
-    p->uv_addr = s->dlist[(*idx)++];
-    p->uv_pitch = s->dlist[(*idx)++];
-
-    p->fmt = ctl0 & 0x1fu;
-    p->hflip = (ctl0 & SCALER6_CTL0_HFLIP) != 0;
-    p->vflip = (ctl0 & SCALER6_CTL0_VFLIP) != 0;
-    p->alpha = (ctl0 >> 20) & 0xffu;
+    ctl2 = s->dlist[(*idx)++];
+    p->alpha = (ctl2 >> 4) & 0xffu;
     if (p->alpha == 0) {
         p->alpha = 0xffu;
     }
-    p->dst_x = pos0 & 0x3fffu;
-    p->dst_y = (pos0 >> 16) & 0x3fffu;
-    p->src_w = (pos1 & 0x3fffu) + 1;
-    p->src_h = ((pos1 >> 16) & 0x3fffu) + 1;
-    p->dst_w = p->src_w;
-    p->dst_h = p->src_h;
-    p->addr = ptr0;
+    if (!(ctl0 & SCALER6_CTL0_UNITY)) {
+        pos1 = s->dlist[(*idx)++];
+        p->dst_w = (pos1 & 0x1fffu) + 1;
+        p->dst_h = ((pos1 >> 16) & 0x1fffu) + 1;
+    }
+    pos2 = s->dlist[(*idx)++];
+    (*idx)++; /* pos3 context word (0xc0c0c0c0) */
+    ptr0 = s->dlist[(*idx)++];
+    ptr1 = s->dlist[(*idx)++];
+    pitch = s->dlist[(*idx)++];
+
+    p->fmt = ctl0 & 0x1fu;
+    p->hflip = (pos0 & SCALER6_POS0_HFLIP) != 0;
+    p->vflip = (ptr0 & SCALER6_PTR0_VFLIP) != 0;
+    p->dst_x = pos0 & 0x1fffu;
+    p->dst_y = (pos0 >> 16) & 0x1fffu;
+    p->src_w = (pos2 & 0x1fffu) + 1;
+    p->src_h = ((pos2 >> 16) & 0x1fffu) + 1;
+    if (ctl0 & SCALER6_CTL0_UNITY) {
+        p->dst_w = p->src_w;
+        p->dst_h = p->src_h;
+    }
+    p->addr = ((uint64_t)(ptr0 & 0xffu) << 32) | ptr1;
+    p->pitch = pitch & 0x1ffffu;
     return true;
 }
 
