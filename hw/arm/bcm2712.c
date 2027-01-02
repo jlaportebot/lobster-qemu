@@ -702,6 +702,16 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     /* Pass through inbound GPIO lines to GIC */
     qdev_init_gpio_in(dev, bcm2712_gic_set_irq, GIC_NUM_IRQS);
 
+    {
+        Object *iommu1 = object_resolve_path_component(OBJECT(s), "iommu1");
+        MemoryRegion *hvs_mr = iommu1 ?
+            bcm2712_iommu_get_mr(BCM2712_IOMMU(iommu1)) : NULL;
+
+        if (!bcm2712_display_realize(ps_base, gicdev, hvs_mr, errp)) {
+            return;
+        }
+    }
+
     /* Pass through outbound IRQ lines from the GIC */
     qdev_pass_gpios(DEVICE(&s->gic), DEVICE(&s->peripherals), NULL);
 }

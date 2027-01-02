@@ -254,6 +254,7 @@ qtests_aarch64 = \
   (config_all_devices.has_key('CONFIG_XLNX_ZYNQMP_ARM') ? ['xlnx-can-test', 'fuzz-xlnx-dp-test'] : []) + \
   (config_all_devices.has_key('CONFIG_XLNX_VERSAL') ? ['xlnx-canfd-test', 'xlnx-versal-trng-test'] : []) + \
   (config_all_devices.has_key('CONFIG_RASPI') ? ['bcm2712-avs-test', 'bcm2712-sdhci-test',
+                                              'bcm2712-display-test',
                                               'bcm2835-dma-test', 'bcm2835-i2c-test',
                                               'bcm2712-pcie-test', 'bcm2712-mip-test',
                                               'rp1-test', 'rp1-clocks-test',
