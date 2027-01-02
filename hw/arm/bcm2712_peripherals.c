@@ -553,9 +553,7 @@ static void bcm2712_peripherals_realize(DeviceState *dev, Error **errp)
     create_unimp(s_base, &s->l2_intc_hdmi1, "bcm2712-l2-intc-hdmi1", L2_INTC_HDMI1_OFFSET, L2_INTC_SIZE);
     create_unimp(s_base, &s->l2_intc_hdmi2, "bcm2712-l2-intc-hdmi2", L2_INTC_HDMI2_OFFSET, L2_INTC_SIZE);
     create_unimp(s_base, &s->l2_intc_gpio, "bcm2712-l2-intc-gpio", L2_INTC_GPIO_OFFSET, L2_INTC_SIZE);
-    if (!bcm2712_display_realize(s_base, errp)) {
-        return;
-    }
+    /* Display pipeline is realized in bcm2712.c once the GIC is ready */
     /* brcmstb GPIO: card detect and SD supplies are on gpio1 */
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->gpio0), errp) ||
         !sysbus_realize(SYS_BUS_DEVICE(&s->gpio1), errp)) {

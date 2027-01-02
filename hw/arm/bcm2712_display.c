@@ -118,7 +118,8 @@ static bool map_hdmi(MemoryRegion *peri, SysBusDevice *l2_hdmi,
     return true;
 }
 
-bool bcm2712_display_realize(BCMSocPeripheralBaseState *s_base, Error **errp)
+bool bcm2712_display_realize(BCMSocPeripheralBaseState *s_base,
+                             DeviceState *gic, Error **errp)
 {
     static const int h0_irqs[BCM2712_HDMI_NUM_IRQS] = { 1, 2, 3, 7, 8 };
     static const int h1_irqs[BCM2712_HDMI_NUM_IRQS] = { 11, 12, 13, 14, 15 };
@@ -133,15 +134,11 @@ bool bcm2712_display_realize(BCMSocPeripheralBaseState *s_base, Error **errp)
     if (!l2_disp || !l2_i2c || !l2_hdmi) {
         return false;
     }
-    sysbus_connect_irq(l2_disp, 0,
-                       qdev_get_gpio_in_named(DEVICE(&s_base->ic),
-                                              BCM2835_IC_GPU_IRQ, 0));
-    sysbus_connect_irq(l2_i2c, 0,
-                       qdev_get_gpio_in_named(DEVICE(&s_base->ic),
-                                              BCM2835_IC_GPU_IRQ, 1));
-    sysbus_connect_irq(l2_hdmi, 0,
-                       qdev_get_gpio_in_named(DEVICE(&s_base->ic),
-                                              BCM2835_IC_GPU_IRQ, 2));
+    if (gic) {
+        sysbus_connect_irq(l2_disp, 0, qdev_get_gpio_in(gic, SPI_L2_DISP));
+        sysbus_connect_irq(l2_i2c, 0, qdev_get_gpio_in(gic, SPI_L2_I2C));
+        sysbus_connect_irq(l2_hdmi, 0, qdev_get_gpio_in(gic, SPI_L2_HDMI));
+    }
 
     i2c0 = map_disp_dev(peri, TYPE_BRCMSTB_I2C, I2C_DDC0_OFF, errp);
     i2c1 = map_disp_dev(peri, TYPE_BRCMSTB_I2C, I2C_DDC1_OFF, errp);
@@ -162,12 +159,10 @@ bool bcm2712_display_realize(BCMSocPeripheralBaseState *s_base, Error **errp)
     if (!pv0 || !pv1 || !mop || !moplet || !hvs) {
         return false;
     }
-    sysbus_connect_irq(pv0, 0,
-                       qdev_get_gpio_in_named(DEVICE(&s_base->ic),
-                                              BCM2835_IC_GPU_IRQ, 3));
-    sysbus_connect_irq(pv1, 0,
-                       qdev_get_gpio_in_named(DEVICE(&s_base->ic),
-                                              BCM2835_IC_GPU_IRQ, 4));
+    if (gic) {
+        sysbus_connect_irq(pv0, 0, qdev_get_gpio_in(gic, SPI_PV0));
+        sysbus_connect_irq(pv1, 0, qdev_get_gpio_in(gic, SPI_PV1));
+    }
     sysbus_connect_irq(mop, 0, qdev_get_gpio_in(DEVICE(l2_disp), 1));
     sysbus_connect_irq(moplet, 0, qdev_get_gpio_in(DEVICE(l2_disp), 0));
     sysbus_connect_irq(hvs, 0, qdev_get_gpio_in(DEVICE(l2_disp), 2));
