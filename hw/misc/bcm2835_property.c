@@ -129,6 +129,21 @@ static void bcm2835_property_mbox_push(BCM2835PropertyState *s, uint32_t value)
             case RPI_FIRMWARE_CORE_CLK_ID:
                 stl_le_phys(&s->dma_as, value + 16, RPI_FIRMWARE_CORE_CLK_RATE);
                 break;
+            case 0x0d: /* hdmi (pi5.dts clock-names = "hdmi") */
+                stl_le_phys(&s->dma_as, value + 16,
+                            tag == RPI_FWREQ_GET_MAX_CLOCK_RATE ?
+                            600000000u : 75000000u);
+                break;
+            case 0x0e: /* bvb (pi5.dts clock-names = "bvb") */
+                stl_le_phys(&s->dma_as, value + 16,
+                            tag == RPI_FWREQ_GET_MAX_CLOCK_RATE ?
+                            300000000u : 75000000u);
+                break;
+            case 0x10: /* disp (pi5.dts clock-names = "disp") */
+                stl_le_phys(&s->dma_as, value + 16,
+                            tag == RPI_FWREQ_GET_MAX_CLOCK_RATE ?
+                            910000000u : 500000000u);
+                break;
             default:
                 stl_le_phys(&s->dma_as, value + 16,
                             RPI_FIRMWARE_DEFAULT_CLK_RATE);
