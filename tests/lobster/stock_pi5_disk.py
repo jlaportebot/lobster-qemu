@@ -14,6 +14,8 @@ Checks: A the root filesystem mounts from the image's own cmdline.txt PARTUUID
 console (again after the first boot's "reboot", and after one inside QEMU),
 once the journal, forwarded to that console, says the boot has finished,
 C the account logs in, the card is mmcblk0, and "poweroff" ends QEMU.  At the
+The network checks (stock_pi5_net.py) need the host to reach the package
+mirrors.  At the
 end every serial log and every dmesg must be free of errors that
 stock_pi5_log.py does not explain.
 
@@ -33,7 +35,8 @@ import subprocess
 import sys
 import time
 
-from stock_pi5_log import bad_lines, unknown_dmesg
+from stock_pi5_log import bad_lines, clean, unknown_dmesg
+import stock_pi5_net
 
 USER = "pitest"
 SECTOR = 512
@@ -74,6 +77,35 @@ COMMANDS = ("systemctl is-system-running --wait", "systemd-analyze",
             "systemd-analyze blame | head -n 15", GENERATOR_TIMES,
             "uname -a", "lscpu", "free -h", "lsblk", "cat /proc/cmdline",
             "systemctl --failed")
+# RP1 behind PCIe: the functions of the real board, interrupts through MSI-X
+# and MIP, and a GPIO edge made by switching the pull of an input
+RP1_CHECKS = (
+    # the whole listing, as the board prints it
+    ("C lspci -nn lists what the board lists", "lspci -nn",
+     r"\A\s*0002:00:00\.0 PCI bridge \[0604\]: Broadcom Inc\."
+     r" and subsidiaries"
+     r" BCM2712 PCIe Bridge \[14e4:2712\] \(rev 30\)\s*\n"
+     r"0002:01:00\.0 Ethernet controller \[0200\]: Raspberry Pi Ltd"
+     r" RP1 PCIe 2\.0 South Bridge \[1de4:0001\]\s*\Z"),
+    ("C no /dev/pio0: PIO is not modelled", "ls /dev/pio0 2>&1",
+     r"No such file"),
+    ("C the firmware mailbox of RP1 took interrupts",
+     "grep rp1_irq_chip /proc/interrupts",
+     r"(?m)^\s*\d+:(\s+\d+){0,3}\s+[1-9]\d*\b.*rp1_irq_chip\s+58 Level"),
+    ("C pinctrl drives a GPIO high", "pinctrl set 4 op dh; pinctrl get 4",
+     r"4: op .*\| hi"),
+    ("C gpioset drives a GPIO low",
+     "gpioset -t0 -c gpiochip0 4=0; pinctrl get 4", r"4: op .*\| lo"),
+    ("C gpiomon sees an edge through the RP1 interrupt",
+     "pinctrl set 5 ip pd; (sleep 2; pinctrl set 5 pu) & "
+     "timeout 20 gpiomon -n 1 -e rising -c gpiochip0 5; wait",
+     r"(?m)rising\s.*\b5\b"),
+    # for comparison with the board's /proc/interrupts and lspci -xxxx
+    ("C interrupts go through rp1_irq_chip", "cat /proc/interrupts",
+     r"rp1_irq_chip\s+58 Level"),
+    ("C configuration space can be read", "sudo lspci -D -xxxx",
+     r"(?s)0002:01:00\.0 .*\n100: 01 00 02 00 "),
+)
 
 
 class BootError(Exception):
@@ -307,6 +339,7 @@ def qemu_argv(options, overlay, cmdline, reboot_exits):
     drive = f"if=sd,format=qcow2,file={overlay},{CARD_CACHE}"
     argv += ["-append", cmdline, "-drive", drive,
              "-display", "none", "-monitor", "none", "-serial", "stdio"]
+    argv += stock_pi5_net.qemu_args(options.work)
     return argv + (["-no-reboot"] if reboot_exits else [])
 
 
@@ -367,6 +400,10 @@ def log_in(guest, password, seconds):
     guest.send("export SYSTEMD_PAGER=cat PAGER=cat; stty cols 200; "
                "bind 'set enable-bracketed-paste off'")
     command(guest, f"echo {password} | sudo -S -p '' true", seconds)
+    command(guest, f"echo {password} | sudo -S -p '' sh -c "
+            f"'echo \"{USER} ALL=(ALL) NOPASSWD: ALL\" > "
+            f"/etc/sudoers.d/{USER} && chmod 440 /etc/sudoers.d/{USER}'",
+            seconds)
 
 
 def command(guest, line, seconds):
@@ -377,6 +414,11 @@ def command(guest, line, seconds):
     match = guest.need(rb"@@END:(\d+)@@", seconds)
     output = guest.data[start:match.start()].decode("utf-8", "replace")
     return int(match.group(1)), output.replace("\r", "")
+
+
+def without_journal(output):
+    """The journal, forwarded to the console, can cut into any output."""
+    return re.sub(r"(?m)\[ *\d+\.\d+\] \S+\[\d+\]: .*\n", "", clean(output))
 
 
 def check(results, name, passed):
@@ -425,7 +467,29 @@ def check_system(guest, options, results):
         re.search(r"^CPU\(s\):\s+4$", outputs["lscpu"], re.M)))
     check(results, "C no failed units",
           "0 loaded units listed" in outputs["systemctl --failed"])
+    check_rp1(guest, options, results)
+    check_network(guest, options, results)
     check_dmesg(guest, options, results)
+
+
+def check_rp1(guest, options, results):
+    for name, line, pattern in RP1_CHECKS:
+        status, output = command(guest, line, options.timeout)
+        print(f"--- $ {line} (status {status})\n{output}", flush=True)
+        check(results, name,
+              bool(re.search(pattern, without_journal(output))))
+
+
+def check_network(guest, options, results):
+    def run(line):
+        status, output = command(guest, line, options.timeout)
+        print(f"--- $ {line[:100]} (status {status})\n{output}", flush=True)
+        return without_journal(output)
+
+    # emulation is slow: less data, a shorter run
+    size, seconds = (1 << 30, 60) if options.accel == "kvm" else (64 << 20, 20)
+    stock_pi5_net.check_network(options.work, run, check, results, size,
+                                seconds)
 
 
 def restart_through_firmware(guest, options, base, overlay):

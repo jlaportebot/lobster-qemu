@@ -25,21 +25,21 @@ BAD_RE = re.compile("|".join((
 
 # (pattern, why it is expected on this machine)
 KNOWN = (
+    (r"macb 1f00100000\.ethernet: probe with driver macb failed with error -5",
+     "the Ethernet MAC of RP1 is not modelled yet (stage S4)"),
+    (r"dwc3 1f00[23]00000\.usb: this is not a DesignWare USB3 DRD Core",
+     "the USB controllers of RP1 are not modelled yet (stage S5)"),
     (r"KASLR disabled due to lack of seed", "no firmware to add kaslr-seed"),
     (r"OF: reserved mem: invalid reg property size in 'linux,cma'",
      "a tree fix-up of the firmware, not applied"),
-    (r"brcm-pcie \S+: PCIe RC controller misconfigured as Endpoint",
-     "PCIe is not modelled yet (stage S3)"),
-    (r"brcm-pcie \S+: probe with driver brcm-pcie failed with error -22",
-     "PCIe is not modelled yet (stage S3)"),
-    (r"platform (rp1_firmware|cam0_reg|cam1_reg|leds): deferred probe pending",
-     "RP1 sits behind PCIe (stage S3)"),
     (r"hrtimer: interrupt took \d+ ns", "the host was busy"),
     (r"of_clk_hw_onecell_get: invalid index (7|11)$",
      "firmware clocks of the ISP and HEVC blocks are not provided"),
     (r"(pispbe|rpi-hevc-dec) \S+: (error -ENOENT: Failed to (get clock|probe "
      r"hardware)|probe with driver \S+ failed with error -2)$",
      "no ISP and no HEVC decoder"),
+    (r"rp1-pio 1f00178000\.pio: probe with driver rp1-pio failed with error -95",
+     "PIO is not modelled"),
     (r"hci_uart_bcm serial0-0: supply v(bat|ddio) not found, using dummy",
      "no supply for it in the official tree"),
     (r"Bluetooth: hci0: (command 0x[0-9a-f]+ tx timeout|BCM: (failed to write "
