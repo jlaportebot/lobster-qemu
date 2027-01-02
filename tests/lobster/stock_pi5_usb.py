@@ -29,8 +29,8 @@ def qemu_args(work):
     if not os.path.exists(disk):
         subprocess.run(["truncate", "-s", "16M", disk], check=True)
     return [
-        "-device", "usb-kbd,id=kbd0",
-        "-device", "usb-tablet,id=tablet0",
+        "-device", "usb-kbd,bus=rp1-xhci0.0,id=kbd0",
+        "-device", "usb-tablet,bus=rp1-xhci1.0,id=tablet0",
         "-drive", f"if=none,id=usbdisk0,format=raw,file={disk}",
-        "-device", "usb-storage,drive=usbdisk0,id=usbms0",
+        "-device", "usb-storage,bus=rp1-xhci0.0,drive=usbdisk0,id=usbms0",
     ]
