@@ -256,6 +256,7 @@ qtests_aarch64 = \
   (config_all_devices.has_key('CONFIG_RASPI') ? ['bcm2712-avs-test', 'bcm2712-sdhci-test',
                                               'bcm2835-dma-test', 'bcm2835-i2c-test',
                                               'bcm2712-pcie-test', 'bcm2712-mip-test',
+                                              'bcm2712-rtc-pwr-test',
                                               'rp1-test', 'rp1-clocks-test',
                                               'rp1-gpio-test', 'rp1-mbox-test',
                                               'rp1-periph-test', 'rp1-gem-test',

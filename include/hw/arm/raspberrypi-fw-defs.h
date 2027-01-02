@@ -75,6 +75,8 @@ enum rpi_firmware_property_tag {
     RPI_FWREQ_GET_POE_HAT_VAL =                        0x00030049,
     RPI_FWREQ_SET_POE_HAT_VAL =                        0x00038049,
     RPI_FWREQ_SET_PRIVATE_KEY =                        0x00038081,
+    RPI_FWREQ_GET_RTC_REG =                            0x00030087,
+    RPI_FWREQ_SET_RTC_REG =                            0x00038087,
     RPI_FWREQ_SET_POE_HAT_VAL_OLD =                    0x00030050,
     RPI_FWREQ_NOTIFY_XHCI_RESET =                      0x00030058,
     RPI_FWREQ_GET_REBOOT_FLAGS =                       0x00030064,
@@ -160,6 +162,22 @@ enum rpi_firmware_clk_id {
     RPI_FIRMWARE_VEC_CLK_ID,
     RPI_FIRMWARE_NUM_CLK_ID,
 };
+
+enum rpi_rtc_reg {
+    RPI_RTC_TIME = 0,
+    RPI_RTC_ALARM = 1,
+    RPI_RTC_ALARM_PENDING = 2,
+    RPI_RTC_ALARM_ENABLE = 3,
+    RPI_RTC_BBAT_CHG_VOLTS = 4,
+    RPI_RTC_BBAT_CHG_VOLTS_MIN = 5,
+    RPI_RTC_BBAT_CHG_VOLTS_MAX = 6,
+    RPI_RTC_BBAT_VOLTS = 7,
+    RPI_RTC_NUM_REGS,
+};
+
+#define RPI_RTC_BBAT_CHG_VOLTS_MIN_UV  1300000
+#define RPI_RTC_BBAT_CHG_VOLTS_MAX_UV  4400000
+#define RPI_RTC_BBAT_VOLTS_DEFAULT_UV  3000000
 
 struct rpi_firmware_property_tag_header {
     uint32_t tag;

@@ -11,6 +11,9 @@
 
 #include "hw/misc/bcm2712_rng200.h"
 #include "hw/gpio/brcmstb_gpio.h"
+#include "hw/intc/brcmstb_l2_intc.h"
+#include "qemu/notify.h"
+#include "qemu/timer.h"
 #include "hw/arm/bcm2835_peripherals.h"
 #include "hw/arm/bcm2712_rp1.h"
 #include "hw/arm/bcm2712_v3d.h"
@@ -26,6 +29,7 @@
 #define GIC_SPI_INTERRUPT_MBOX         33
 #define GIC_SPI_INTERRUPT_UART0        121
 #define GIC_SPI_INTERRUPT_UART1        122
+#define GIC_SPI_INTERRUPT_L2_MAIN      244 /* intc@7d508400 (0xf4) */
 #define GIC_SPI_INTERRUPT_SDHOST       120
 #define GIC_SPI_INTERRUPT_EMMC         126
 #define GIC_SPI_INTERRUPT_EMMC2       274
@@ -195,9 +199,11 @@ struct BCM2712PeripheralState {
     UnimplementedDeviceState l2_intc_hdmi0;
     UnimplementedDeviceState l2_intc_main;     /* intc@7d503000 - brcm,l2-intc */
     UnimplementedDeviceState l2_intc_hdmi1;  /* intc@7d508380 - brcm,bcm7271-l2-intc */
-    UnimplementedDeviceState l2_intc_hdmi2;  /* intc@7d508400 - brcm,bcm7271-l2-intc */
+    BrcmstbL2IntcState l2_intc_hdmi2;       /* intc@7d508400 - brcm,bcm7271-l2-intc */
     UnimplementedDeviceState l2_intc_gpio;   /* intc@7d517b00 - brcm,bcm7271-l2-intc */
     BrcmstbGPIOState gpio0;                  /* gpio@7d508500 */
+    QEMUTimer pwr_button_timer;
+    Notifier powerdown_notifier;
     BrcmstbGPIOState gpio1;                  /* gpio@7d517c00 */
     UnimplementedDeviceState pinctrl;          /* pinctrl@7d504100 - brcm,bcm2712-pinctrl */
     UnimplementedDeviceState aon_pinctrl;      /* pinctrl@7d510700 - brcm,bcm2712-aon-pinctrl */

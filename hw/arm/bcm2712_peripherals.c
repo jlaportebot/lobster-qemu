@@ -11,6 +11,7 @@
 #include "qemu/module.h"
 #include "hw/arm/raspi_platform.h"
 #include "hw/arm/bcm2712_peripherals.h"
+#include "system/runstate.h"
 #include "hw/arm/bcm2712_rp1.h"
 #include "hw/arm/bcm2712_v3d.h"
 #include "hw/pci/pci.h"
@@ -60,6 +61,26 @@
 #define L2_INTC_HDMI2_OFFSET  0x1508400
 #define L2_INTC_GPIO_OFFSET   0x1517b00
 #define GPIO0_OFFSET          0x1508500  /* gpio@7d508500 */
+#define L2_INTC_MAIN_SPI      0xf4       /* GIC SPI 244 for intc@7d508400 */
+#define BCM2712_PWR_GPIO_PIN  20         /* gpio0 line 20 (active low) */
+#define PWR_BUTTON_PULSE_MS   100
+
+static void bcm2712_pwr_button_release(void *opaque)
+{
+    BCM2712PeripheralState *s = opaque;
+
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->gpio0), BCM2712_PWR_GPIO_PIN), 1);
+}
+
+static void bcm2712_powerdown_notify(Notifier *notifier, void *data)
+{
+    BCM2712PeripheralState *s = container_of(notifier, BCM2712PeripheralState,
+                                             powerdown_notifier);
+
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->gpio0), BCM2712_PWR_GPIO_PIN), 0);
+    timer_mod(&s->pwr_button_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + PWR_BUTTON_PULSE_MS);
+}
 #define GPIO1_OFFSET          0x1517c00  /* gpio@7d517c00 */
 #define PINCTRL_OFFSET        0x1504100  /* pinctrl@7d504100 */
 #define PINCTRL_SIZE          0x30
@@ -98,6 +119,8 @@ static void bcm2712_peripherals_init(Object *obj)
     /* EMMC2 */
     object_initialize_child(obj, "emmc2", &s->emmc2, TYPE_SYSBUS_SDHCI);
 
+    object_initialize_child(obj, "l2-intc-hdmi2", &s->l2_intc_hdmi2,
+                            TYPE_BRCMSTB_L2_INTC);
     object_initialize_child(obj, "gpio0", &s->gpio0, TYPE_BRCMSTB_GPIO);
     object_initialize_child(obj, "gpio1", &s->gpio1, TYPE_BRCMSTB_GPIO);
 
@@ -555,7 +578,11 @@ static void bcm2712_peripherals_realize(DeviceState *dev, Error **errp)
     create_unimp(s_base, &s->l2_intc_hdmi0, "bcm2712-l2-intc-hdmi0", L2_INTC_HDMI0_OFFSET, L2_INTC_SIZE);
     create_unimp(s_base, &s->l2_intc_main, "bcm2712-l2-intc-main", L2_INTC_MAIN_OFFSET, L2_INTC_SIZE);
     create_unimp(s_base, &s->l2_intc_hdmi1, "bcm2712-l2-intc-hdmi1", L2_INTC_HDMI1_OFFSET, L2_INTC_SIZE);
-    create_unimp(s_base, &s->l2_intc_hdmi2, "bcm2712-l2-intc-hdmi2", L2_INTC_HDMI2_OFFSET, L2_INTC_SIZE);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->l2_intc_hdmi2), errp)) {
+        return;
+    }
+    memory_region_add_subregion(&s_base->peri_mr, L2_INTC_HDMI2_OFFSET,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->l2_intc_hdmi2), 0));
     create_unimp(s_base, &s->l2_intc_gpio, "bcm2712-l2-intc-gpio", L2_INTC_GPIO_OFFSET, L2_INTC_SIZE);
     /* brcmstb GPIO: card detect and SD supplies are on gpio1 */
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->gpio0), errp) ||
@@ -566,6 +593,14 @@ static void bcm2712_peripherals_realize(DeviceState *dev, Error **errp)
         sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->gpio0), 0));
     memory_region_add_subregion(&s_base->peri_mr, GPIO1_OFFSET,
         sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->gpio1), 0));
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->gpio0), 0,
+                       qdev_get_gpio_in(DEVICE(&s->l2_intc_hdmi2), 0));
+    /* pwr_button (gpio0 line 20) is active-low: idle high */
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->gpio0), BCM2712_PWR_GPIO_PIN), 1);
+    timer_init_ms(&s->pwr_button_timer, QEMU_CLOCK_VIRTUAL,
+                  bcm2712_pwr_button_release, s);
+    s->powerdown_notifier.notify = bcm2712_powerdown_notify;
+    qemu_register_powerdown_notifier(&s->powerdown_notifier);
     create_unimp(s_base, &s->pinctrl, "bcm2712-pinctrl", PINCTRL_OFFSET, PINCTRL_SIZE);
     create_unimp(s_base, &s->aon_pinctrl, "bcm2712-aon-pinctrl", AON_PINCTRL_OFFSET, AON_PINCTRL_SIZE);
 

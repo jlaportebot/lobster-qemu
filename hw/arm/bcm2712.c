@@ -230,6 +230,9 @@ static bool bcm2712_realize_mmc(BCM2712State *s, Error **errp)
     qdev_connect_gpio_out_named(DEVICE(&s->sdhci_sd), "card-inserted", 0,
         qemu_irq_invert(qdev_get_gpio_in(DEVICE(&ps->gpio1),
                                          BCM2712_SD_CDET_N_LINE)));
+    sysbus_connect_irq(SYS_BUS_DEVICE(&ps->l2_intc_hdmi2), 0,
+                       qdev_get_gpio_in(DEVICE(&s->gic),
+                                        GIC_SPI_INTERRUPT_L2_MAIN));
     memory_region_set_enabled(
         sysbus_mmio_get_region(SYS_BUS_DEVICE(&ps->emmc2), 0), false);
     return true;

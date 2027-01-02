@@ -12,6 +12,7 @@
 #include "net/net.h"
 #include "hw/display/bcm2835_fb.h"
 #include "hw/nvram/bcm2835_otp.h"
+#include "hw/arm/raspberrypi-fw-defs.h"
 #include "qom/object.h"
 
 #define TYPE_BCM2835_PROPERTY "bcm2835-property"
@@ -34,6 +35,8 @@ struct BCM2835PropertyState {
     uint32_t addr;
     char *command_line;
     bool pending;
+    int64_t rtc_offset;
+    uint32_t rtc_regs[RPI_RTC_NUM_REGS];
 };
 
 #endif

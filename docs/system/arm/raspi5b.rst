@@ -88,3 +88,16 @@ packet timestamps work. Differences from the chip: large send offload is not
 offered (``ethtool -k`` shows TSO off), there is no pause or
 Energy-Efficient-Ethernet signalling, and the PHY's LEDs and power saving
 registers only keep what is written to them.
+
+Real-Time Clock, Power Button, and USB Audio
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- **RTC (``rpi-rtc``)**: VideoCore mailbox property tags ``0x00030087``
+  (``GET_RTC_REG``) and ``0x00038087`` (``SET_RTC_REG``) are implemented in
+  ``bcm2835_property.c``, backed by ``QEMU_CLOCK_HOST`` plus a writable offset.
+- **Power Button (``pwr_button``)**: QMP ``system_powerdown`` pulses
+  ``gpio@7d508500`` line 20 (active low) for 100 ms, raising its edge interrupt
+  through ``intc@7d508400`` (``brcm,bcm7271-l2-intc``, GIC SPI 244).
+- **USB Audio**: Attach a USB audio device to either RP1 xHCI controller, e.g.::
+
+    -audiodev wav,id=snd0,path=out.wav -device usb-audio,bus=rp1-xhci1.0,audiodev=snd0

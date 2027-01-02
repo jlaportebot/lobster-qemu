@@ -16,10 +16,42 @@
 #include "system/dma.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "trace.h"
 #include "hw/arm/raspi_platform.h"
 
 #define VCHI_BUSADDR_SIZE       sizeof(uint32_t)
+
+static uint32_t bcm2835_property_get_rtc_reg(BCM2835PropertyState *s,
+                                             uint32_t reg_id)
+{
+    int64_t now_s;
+
+    if (reg_id >= RPI_RTC_NUM_REGS) {
+        return 0;
+    }
+    if (reg_id == RPI_RTC_TIME) {
+        now_s = qemu_clock_get_ns(QEMU_CLOCK_HOST) / NANOSECONDS_PER_SECOND;
+        return (uint32_t)(now_s + s->rtc_offset);
+    }
+    return s->rtc_regs[reg_id];
+}
+
+static void bcm2835_property_set_rtc_reg(BCM2835PropertyState *s,
+                                         uint32_t reg_id, uint32_t val)
+{
+    int64_t now_s;
+
+    if (reg_id >= RPI_RTC_NUM_REGS) {
+        return;
+    }
+    if (reg_id == RPI_RTC_TIME) {
+        now_s = qemu_clock_get_ns(QEMU_CLOCK_HOST) / NANOSECONDS_PER_SECOND;
+        s->rtc_offset = (int64_t)val - now_s;
+        return;
+    }
+    s->rtc_regs[reg_id] = val;
+}
 
 /* https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface */
 
@@ -90,6 +122,25 @@ static void bcm2835_property_mbox_push(BCM2835PropertyState *s, uint32_t value)
             stl_le_phys(&s->dma_as, value + 16, s->fbdev->vcram_size);
             resplen = 8;
             break;
+        case RPI_FWREQ_GET_RTC_REG:
+        {
+            uint32_t reg_id = ldl_le_phys(&s->dma_as, value + 12);
+            uint32_t reg_val = bcm2835_property_get_rtc_reg(s, reg_id);
+            stl_le_phys(&s->dma_as, value + 12, reg_id);
+            stl_le_phys(&s->dma_as, value + 16, reg_val);
+            resplen = 8;
+            break;
+        }
+        case RPI_FWREQ_SET_RTC_REG:
+        {
+            uint32_t reg_id = ldl_le_phys(&s->dma_as, value + 12);
+            uint32_t reg_val = ldl_le_phys(&s->dma_as, value + 16);
+            bcm2835_property_set_rtc_reg(s, reg_id, reg_val);
+            stl_le_phys(&s->dma_as, value + 12, reg_id);
+            stl_le_phys(&s->dma_as, value + 16, reg_val);
+            resplen = 8;
+            break;
+        }
         case RPI_FWREQ_SET_POWER_STATE:
         {
             /*
@@ -528,6 +579,11 @@ static void bcm2835_property_reset(DeviceState *dev)
     BCM2835PropertyState *s = BCM2835_PROPERTY(dev);
 
     s->pending = false;
+    s->rtc_offset = 0;
+    memset(s->rtc_regs, 0, sizeof(s->rtc_regs));
+    s->rtc_regs[RPI_RTC_BBAT_CHG_VOLTS_MIN] = RPI_RTC_BBAT_CHG_VOLTS_MIN_UV;
+    s->rtc_regs[RPI_RTC_BBAT_CHG_VOLTS_MAX] = RPI_RTC_BBAT_CHG_VOLTS_MAX_UV;
+    s->rtc_regs[RPI_RTC_BBAT_VOLTS] = RPI_RTC_BBAT_VOLTS_DEFAULT_UV;
 }
 
 static void bcm2835_property_realize(DeviceState *dev, Error **errp)
