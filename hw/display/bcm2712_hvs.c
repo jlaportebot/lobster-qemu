@@ -239,24 +239,34 @@ static void hvs_update_display(void *opaque)
     BCM2712HVSState *s = opaque;
     DisplaySurface *surface = qemu_console_surface(s->con);
     uint32_t *fb;
+    int active_ch = -1, ch;
 
-    if ((!s->dirty && !(s->dispctrl & SCALER6_DISPX_CTRL0_ENB)) || !surface) {
+    for (ch = 0; ch < BCM2712_HVS_NUM_CH; ch++) {
+        if (s->disp_ctrl0[ch] & SCALER6_DISPX_CTRL0_ENB) {
+            active_ch = ch;
+            break;
+        }
+    }
+    if ((!s->dirty && active_ch < 0) || !surface) {
         return;
+    }
+    if (active_ch < 0) {
+        active_ch = 0;
     }
     fb = surface_data(surface);
     s->width = surface_width(surface);
     s->height = surface_height(surface);
-    hvs_render_channel(s, 0, fb);
+    hvs_render_channel(s, active_ch, fb);
     s->dirty = false;
     dpy_gfx_update_full(s->con);
-    qemu_irq_pulse(s->eof_irq[0]);
+    qemu_irq_pulse(s->eof_irq[active_ch]);
 }
 
 static uint64_t hvs_read_disp_ch(BCM2712HVSState *s, int ch, hwaddr off)
 {
     switch (off) {
     case SCALER6_DISPX_CTRL0:
-        return ch == 0 ? s->dispctrl : 0;
+        return s->disp_ctrl0[ch];
     case SCALER6_DISPX_BGND:
         return s->disp_bkgnd[ch];
     case SCALER6_DISPX_LPTRS:
@@ -276,9 +286,7 @@ static void hvs_write_disp_ch(BCM2712HVSState *s, int ch, hwaddr off,
     case SCALER6_DISPX_CTRL0: {
         uint32_t w = SCALER6_DISPX_CTRL0_FWIDTH(v) + 1;
         uint32_t h = SCALER6_DISPX_CTRL0_LINES(v) + 1;
-        if (ch == 0) {
-            s->dispctrl = v;
-        }
+        s->disp_ctrl0[ch] = v;
         if ((v & SCALER6_DISPX_CTRL0_ENB) && w > 0 && h > 0) {
             qemu_console_resize(s->con, w, h);
         }
@@ -381,6 +389,7 @@ static void bcm2712_hvs_reset(DeviceState *dev)
 
     s->dispctrl = 0;
     s->dispstat = 0;
+    memset(s->disp_ctrl0, 0, sizeof(s->disp_ctrl0));
     memset(s->disp_list_x, 0, sizeof(s->disp_list_x));
     memset(s->disp_bkgnd, 0, sizeof(s->disp_bkgnd));
     memset(s->dlist, 0, sizeof(s->dlist));
@@ -412,6 +421,7 @@ static const VMStateDescription vmstate_bcm2712_hvs = {
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(dispctrl, BCM2712HVSState),
+        VMSTATE_UINT32_ARRAY(disp_ctrl0, BCM2712HVSState, BCM2712_HVS_NUM_CH),
         VMSTATE_UINT32(dispstat, BCM2712HVSState),
         VMSTATE_UINT32_ARRAY(disp_list_x, BCM2712HVSState, BCM2712_HVS_NUM_CH),
         VMSTATE_UINT32_ARRAY(disp_bkgnd, BCM2712HVSState, BCM2712_HVS_NUM_CH),

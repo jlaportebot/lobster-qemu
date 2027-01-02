@@ -55,6 +55,7 @@ struct BCM2712HVSState {
     QemuConsole *con;
     qemu_irq eof_irq[BCM2712_HVS_NUM_CH];
     uint32_t dispctrl;
+    uint32_t disp_ctrl0[BCM2712_HVS_NUM_CH];
     uint32_t dispstat;
     uint32_t disp_list_x[BCM2712_HVS_NUM_CH];
     uint32_t disp_bkgnd[BCM2712_HVS_NUM_CH];
