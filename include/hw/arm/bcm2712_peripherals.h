@@ -233,4 +233,6 @@ struct BCM2712PeripheralClass {
     uint64_t peri_size;
 };
 
+bool bcm2712_display_realize(BCMSocPeripheralBaseState *s_base, Error **errp);
+
 #endif /* BCM2712_PERIPHERALS_H */
